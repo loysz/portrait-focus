@@ -15,9 +15,10 @@ Calibration_*.csv
 *.rw2
 *.xmp
 
-# Compiled binaries and logs (PortraitFocus_v10.exe is published via GitHub Releases)
+# Compiled binaries, logs, and obsolete cleanup scripts (PortraitFocus_v10.exe is published via GitHub Releases)
 *.exe
 *.log
+Cleanup_*.bat
 
 # Rust build artifacts
 rust_port/target/
