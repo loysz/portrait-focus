@@ -1,0 +1,33 @@
+# Personal photos, calibration records, and scan outputs (never commit)
+samples/
+_archive/
+_portrait_focus_results/
+_subject_blur_results/
+Calibration_*.csv
+*.nef
+*.NEF
+*.nrw
+*.dng
+*.cr2
+*.cr3
+*.arw
+*.raf
+*.rw2
+*.xmp
+
+# Compiled binaries and logs (PortraitFocus_v10.exe is published via GitHub Releases)
+*.exe
+*.log
+
+# Rust build artifacts
+rust_port/target/
+
+# Python environments and build caches
+.venv/
+build/
+dist/
+__pycache__/
+*.pyc
+
+# Large Python model downloads (rust_port/models/yunet.onnx is kept for cargo build)
+/models/

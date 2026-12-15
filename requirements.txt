@@ -1,0 +1,6 @@
+# Python 3.11 or 3.12 x64. Keep NumPy below 2 for compatibility with MediaPipe 0.10.21.
+numpy==1.26.4
+opencv-contrib-python==4.11.0.86
+Pillow>=10.4,<13
+rawpy==0.24.0
+mediapipe==0.10.21
