@@ -348,7 +348,7 @@ pub fn evidence_flags(r: &PhotoResult) -> Vec<String> {
         .filter_map(|(k, v)| {
             if v.len() == 2
                 && v.iter()
-                    .all(|e| e.blink.is_some_and(|b| b >= 0.85) && e.width >= 48.0)
+                    .all(|e| e.blink.is_some_and(|b| b >= 0.85) && e.width >= 24.0)
             {
                 Some(k)
             } else {

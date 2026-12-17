@@ -115,8 +115,8 @@ fn eye_sharp_vs_blurred_and_guards() {
     assert!(sharp_eye.score.is_some(), "expected valid sharp eye score, got {:?}", sharp_eye);
     assert!(sharp_eye.score.unwrap() > 10.0);
 
-    // Small eye (<48px) rejected
-    let small_lms = make_eye_landmarks(120.0, 150.0, 30.0);
+    // Small eye (<22px) rejected
+    let small_lms = make_eye_landmarks(120.0, 150.0, 16.0);
     let small_eye = measure_eye(&img, &small_lms, "right", Some(0.1));
     assert!(small_eye.score.is_none());
     assert!(small_eye.reason.contains("too small"));
@@ -594,4 +594,29 @@ fn sample_nef_embedded_preview_and_fast_decode() {
     assert!(m.tiles >= 10);
     let p25 = m.edge.as_ref().and_then(|e| e.p25).unwrap_or(99.0);
     assert!(p25 < 7.0, "expected sharp face edge p25 < 7.0, got {p25}");
+}
+
+#[test]
+fn pfld_106_model_loads_and_refines_sample_nef() {
+    let _pfld = portrait_focus::detector::pfld::PfldLandmarker::new()
+        .expect("embedded PFLD-106 ONNX model must load");
+    let det = portrait_focus::detector::yunet::YuNetDetector::new()
+        .expect("YuNet + PFLD-106 detector must load");
+    assert!(det.device_name().contains("PFLD-106"));
+
+    for name in ["DSC_0013.NEF", "DSC_0033.NEF"] {
+        let sample = PathBuf::from(format!("../samples/{name}"));
+        if !sample.is_file() {
+            continue;
+        }
+        let prev = read_preview_rgb(&sample).expect("preview decodes");
+        let res = analyze_pixels(&prev, name, &det, 3.0, 10.0, None, Some(&sample));
+        assert!(res.faces >= 1, "{name} should detect faces");
+        let scored_eyes = res.eyes.iter().filter(|e| e.score.is_some()).count();
+        assert!(
+            scored_eyes >= 1,
+            "{name} should score at least 1 eye, got eyes: {:?}",
+            res.eyes
+        );
+    }
 }

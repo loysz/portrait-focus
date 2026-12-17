@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-pub const EVIDENCE_VERSION: u32 = 6;
-pub const CACHE_VERSION: &str = "v10-fast-1";
+pub const EVIDENCE_VERSION: u32 = 7;
+pub const CACHE_VERSION: &str = "v10.1-pfld106";
 pub const DEFAULT_LOW: f64 = 3.0;
 pub const DEFAULT_HIGH: f64 = 10.0;
 pub const OUT_DIR: &str = "_portrait_focus_results";

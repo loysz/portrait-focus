@@ -77,8 +77,8 @@ pub fn measure_eye(
         reason: reason.to_string(),
     };
 
-    if ew < 48.0 {
-        return invalid("Eye too small (<48 pixels)");
+    if ew < 22.0 {
+        return invalid("Eye too small (<22 pixels)");
     }
     if min_x < 0.0 || min_y < 0.0 || max_x >= w as f64 || max_y >= h as f64 {
         return invalid("Eye outside image");
@@ -86,7 +86,7 @@ pub fn measure_eye(
     if blink.is_some_and(|b| b >= 0.65) || aperture < 0.10 {
         return invalid("Possible closed/occluded eye");
     }
-    if bbox.width().min(bbox.height()) < 12 {
+    if bbox.width().min(bbox.height()) < 8 {
         return invalid("Eye crop too small");
     }
 
@@ -102,7 +102,8 @@ pub fn measure_eye(
         }
     }
 
-    let scale = 64.0 / ew;
+    // Cap upscaling to 2.0x for smaller eyes (22..48px) to avoid synthetic interpolation blur.
+    let scale = (64.0 / ew).min(2.0);
     let dw = (cw as f64 * scale).round().max(12.0) as usize;
     let dh = (ch as f64 * scale).round().max(12.0) as usize;
     let resized = resize_gray_f32(&gray, cw, ch, dw, dh);
@@ -118,7 +119,7 @@ pub fn measure_eye(
         .sum::<f64>()
         / n;
     let std = var.sqrt();
-    if std < 10.0 {
+    if std < 7.5 {
         let est_blink = blink.or_else(|| Some(estimate_blink_prob(&resized, dw, dh)));
         return Eye {
             side: side.to_string(),
@@ -131,7 +132,7 @@ pub fn measure_eye(
     }
 
     let est_blink = blink.unwrap_or_else(|| estimate_blink_prob(&resized, dw, dh));
-    if est_blink >= 0.85 {
+    if blink.is_none() && est_blink >= 0.85 {
         return Eye {
             side: side.to_string(),
             bbox,

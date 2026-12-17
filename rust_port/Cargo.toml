@@ -1,6 +1,6 @@
 [package]
 name = "portrait_focus"
-version = "10.0.0"
+version = "10.1.0"
 edition = "2021"
 description = "Portrait Focus v10.0 — Standalone high-performance portrait culling suite"
 

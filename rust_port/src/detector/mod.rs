@@ -10,6 +10,7 @@ use image::RgbImage;
 use std::collections::HashMap;
 use std::path::Path;
 
+pub mod pfld;
 pub mod yunet;
 
 #[derive(Debug, Clone)]

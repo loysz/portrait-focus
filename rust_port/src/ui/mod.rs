@@ -316,7 +316,7 @@ impl PortraitFocusApp {
             viewport: egui::ViewportBuilder::default()
                 .with_inner_size([1520.0, 920.0])
                 .with_min_inner_size([960.0, 640.0])
-                .with_title("Portrait Focus v10.0 | Pro Culling Suite"),
+                .with_title("Portrait Focus v10.1 | Pro Culling Suite"),
             ..Default::default()
         };
         eframe::run_native(
@@ -1285,7 +1285,7 @@ impl eframe::App for PortraitFocusApp {
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.heading("Portrait Focus / v10.0 Pro");
+                ui.heading("Portrait Focus / v10.1 Pro");
                 ui.separator();
                 ui.selectable_value(&mut self.view_tab, ViewTab::Loupe, "Loupe [L]");
                 ui.selectable_value(&mut self.view_tab, ViewTab::Gallery, "Gallery [G]");

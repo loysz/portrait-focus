@@ -6,6 +6,7 @@
 //! so the existing eye sharpness metric can be reused unchanged. Person boxes are
 //! synthesised from faces because no person detector is bundled.
 
+use crate::detector::pfld::PfldLandmarker;
 use crate::detector::{DetectedFace, DetectedObject, DetectionOutput, Detector};
 use crate::metrics::eye::{LEFT_EYE_INDICES, RIGHT_EYE_INDICES};
 use crate::types::Box2D;
@@ -37,6 +38,7 @@ pub struct YuNetDetector {
     plan: Arc<Plan>,
     /// Output index for each of: cls, obj, bbox, kps at strides 8/16/32.
     order: HashMap<String, usize>,
+    pfld: Option<PfldLandmarker>,
 }
 
 impl YuNetDetector {
@@ -68,9 +70,11 @@ impl YuNetDetector {
                 return Err(format!("YuNet output '{key}' not found: {order:?}"));
             }
         }
+        let pfld = PfldLandmarker::new().ok();
         Ok(Self {
             plan,
             order,
+            pfld,
         })
     }
 
@@ -277,23 +281,41 @@ impl Detector for YuNetDetector {
             let eye_mid_x = 0.5 * (f.kps[0].0 + f.kps[1].0);
             let ipd = ((f.kps[1].0 - f.kps[0].0).hypot(f.kps[1].1 - f.kps[0].1)).max(1.0);
             let yaw_asymmetry = Some(((f.kps[2].0 - eye_mid_x).abs() / ipd) as f64);
+            let (landmarks, blendshapes) = if let Some(refiner) = &self.pfld {
+                if let Some(refined) = refiner.refine_face(rgb, bbox, &f.kps) {
+                    (refined.landmarks, refined.blendshapes)
+                } else {
+                    (synth_landmarks(&f.kps), HashMap::new())
+                }
+            } else {
+                (synth_landmarks(&f.kps), HashMap::new())
+            };
             faces.push(DetectedFace {
                 bbox: Some(bbox),
-                landmarks: synth_landmarks(&f.kps),
-                blendshapes: HashMap::new(),
+                landmarks,
+                blendshapes,
                 yaw_asymmetry,
             });
         }
+        let dev = if self.pfld.is_some() {
+            "YuNet + PFLD-106 two-stage face/eye detector (embedded, CPU)"
+        } else {
+            "YuNet face detector (embedded, smart 1-pass CPU)"
+        };
         DetectionOutput {
             faces,
             objects,
             scene_enabled: true,
-            device_label: "YuNet face detector (embedded, smart 1-pass CPU)".to_string(),
+            device_label: dev.to_string(),
             warning: String::new(),
         }
     }
 
     fn device_name(&self) -> &str {
-        "YuNet face detector (embedded, smart 1-pass CPU)"
+        if self.pfld.is_some() {
+            "YuNet + PFLD-106 two-stage face/eye detector (embedded, CPU)"
+        } else {
+            "YuNet face detector (embedded, smart 1-pass CPU)"
+        }
     }
 }

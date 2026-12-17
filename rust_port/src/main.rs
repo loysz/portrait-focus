@@ -13,8 +13,8 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(
     name = "portrait_focus",
-    version = "10.0.0",
-    about = "Portrait Focus v10.0 — Standalone high-performance portrait culling suite"
+    version = "10.1.0",
+    about = "Portrait Focus v10.1 — Standalone high-performance portrait culling suite"
 )]
 struct Cli {
     #[command(subcommand)]
