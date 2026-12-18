@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-pub const EVIDENCE_VERSION: u32 = 7;
-pub const CACHE_VERSION: &str = "v10.1-pfld106";
+pub const EVIDENCE_VERSION: u32 = 8;
+pub const CACHE_VERSION: &str = "v11.0-session";
 pub const DEFAULT_LOW: f64 = 3.0;
 pub const DEFAULT_HIGH: f64 = 10.0;
 pub const OUT_DIR: &str = "_portrait_focus_results";
@@ -76,6 +76,28 @@ impl AiMode {
 
     pub fn all() -> [AiMode; 3] {
         [AiMode::Fast, AiMode::SmartHybrid, AiMode::DeepAi]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum BlurCause {
+    OutOfFocus,
+    MotionBlur,
+    Blink,
+    GroupBlink,
+    LowContrast,
+}
+
+impl BlurCause {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BlurCause::OutOfFocus => "OUT_OF_FOCUS",
+            BlurCause::MotionBlur => "MOTION_BLUR",
+            BlurCause::Blink => "BLINK",
+            BlurCause::GroupBlink => "GROUP_BLINK",
+            BlurCause::LowContrast => "LOW_CONTRAST",
+        }
     }
 }
 
@@ -301,6 +323,36 @@ pub struct ExifMeta {
     pub profile_source: String,
 }
 
+impl ExifMeta {
+    pub fn format_shutter(&self) -> Option<String> {
+        let s = self.shutter.filter(|v| v.is_finite() && *v > 0.0)?;
+        if s < 0.5 {
+            let denom = (1.0 / s).round().max(1.0) as u64;
+            Some(format!("1/{denom}s"))
+        } else {
+            Some(format!("{s:.2}s"))
+        }
+    }
+
+    pub fn telemetry_strip(&self) -> String {
+        let shutter = self.format_shutter().unwrap_or_else(|| "?s".to_string());
+        let ap = self
+            .aperture
+            .map(|a| format!("f/{a:.1}"))
+            .unwrap_or_else(|| "f/?".to_string());
+        let iso = self
+            .iso
+            .map(|v| format!("ISO {}", v.round() as u32))
+            .unwrap_or_else(|| "ISO ?".to_string());
+        let focal = self
+            .focal
+            .map(|f| format!("{f:.0}mm"))
+            .unwrap_or_else(|| "?mm".to_string());
+        let cam = self.camera.as_deref().unwrap_or("Unknown camera");
+        format!("{shutter} • {ap} • {iso} • {focal} • {cam}")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct PixelFeatures {
     #[serde(default)]
@@ -358,6 +410,8 @@ pub struct PhotoResult {
     pub boxes: Vec<Box2D>,
     pub captured: String,
     pub fingerprint: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phash: Option<u64>,
     pub group: String,
     pub best: String,
     #[serde(default)]
@@ -376,6 +430,8 @@ pub struct PhotoResult {
     pub meta: ExifMeta,
     pub pixels: PixelFeatures,
     pub flags: Vec<String>,
+    #[serde(default)]
+    pub blur_causes: Vec<BlurCause>,
     pub timings: HashMap<String, f64>,
     pub evidence_version: u32,
     pub learned: Option<Status>,
@@ -398,6 +454,7 @@ impl PhotoResult {
             boxes: Vec::new(),
             captured: String::new(),
             fingerprint: None,
+            phash: None,
             group: String::new(),
             best: String::new(),
             burst_role: String::new(),
@@ -414,6 +471,7 @@ impl PhotoResult {
             meta: ExifMeta::default(),
             pixels: PixelFeatures::default(),
             flags: Vec::new(),
+            blur_causes: Vec::new(),
             timings: HashMap::new(),
             evidence_version: 0,
             learned: None,

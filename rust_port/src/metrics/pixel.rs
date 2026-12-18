@@ -5,7 +5,7 @@
 use crate::image_io::NativeImage;
 use crate::metrics::edge::{gaussian_blur_f32, percentile_f32, percentile_f64, sobel_3x3, summary, widths};
 use crate::metrics::eye::median_f64;
-use crate::types::{Box2D, PhotoResult, PixelFeatures, RegionMeasurement, Status};
+use crate::types::{BlurCause, Box2D, PhotoResult, PixelFeatures, RegionMeasurement, Status};
 use image::RgbImage;
 use std::collections::HashMap;
 
@@ -334,36 +334,116 @@ pub fn evidence_flags(r: &PhotoResult) -> Vec<String> {
         flags.push("Slow shutter: inspect motion (VR / subject motion unknown)".to_string());
     }
 
-    let mut by: HashMap<String, Vec<&crate::types::Eye>> = HashMap::new();
-    for e in &r.eyes {
-        let key = e
-            .side
-            .rsplit_once(' ')
-            .map(|(k, _)| k.to_string())
-            .unwrap_or_else(|| e.side.clone());
-        by.entry(key).or_default().push(e);
-    }
-    let mut closed: Vec<String> = by
-        .into_iter()
-        .filter_map(|(k, v)| {
-            if v.len() == 2
-                && v.iter()
-                    .all(|e| e.blink.is_some_and(|b| b >= 0.85) && e.width >= 24.0)
-            {
-                Some(k)
-            } else {
-                None
-            }
-        })
-        .collect();
-    closed.sort();
-    if !closed.is_empty() {
-        flags.push(format!("Likely both eyes closed: {}", closed.join(", ")));
+    let closed_nums = closed_eye_faces(r);
+    if !closed_nums.is_empty() {
+        let names: Vec<String> = closed_nums.iter().map(|i| format!("Face {i}")).collect();
+        flags.push(format!("Likely both eyes closed: {}", names.join(", ")));
+        if r.faces >= 2 {
+            flags.push(format!("GROUP_BLINK: {}", names.join(", ")));
+        }
     }
     if r.scene.head_pose_profile {
         flags.push("Profile / turned head".to_string());
     }
     flags
+}
+
+/// Returns sorted 1-based face indices (`Face N`) where both eyes meet the bilateral blink threshold.
+pub fn closed_eye_faces(r: &PhotoResult) -> Vec<usize> {
+    let mut by: HashMap<usize, Vec<&crate::types::Eye>> = HashMap::new();
+    for e in &r.eyes {
+        if let Some(rest) = e.side.strip_prefix("Face ") {
+            if let Some((num_str, _)) = rest.split_once(' ') {
+                if let Ok(idx) = num_str.parse::<usize>() {
+                    by.entry(idx).or_default().push(e);
+                }
+            }
+        }
+    }
+    let mut closed: Vec<usize> = by
+        .into_iter()
+        .filter_map(|(face_idx, eyes)| {
+            if eyes.len() == 2
+                && eyes
+                    .iter()
+                    .all(|e| e.blink.is_some_and(|b| b >= 0.85) && e.width >= 22.0)
+            {
+                Some(face_idx)
+            } else {
+                None
+            }
+        })
+        .collect();
+    closed.sort_unstable();
+    closed
+}
+
+/// Actionable blur-cause classifier combining EXIF shutter/focal rules, pixel anisotropy/coherence,
+/// blink evidence, and native contrast/edge softness.
+pub fn diagnose_blur_causes(r: &PhotoResult, low: f64) -> Vec<BlurCause> {
+    if matches!(r.status, Status::Sharp | Status::Error) {
+        return Vec::new();
+    }
+    let mut causes = Vec::new();
+
+    let f = r.meta.focal.unwrap_or(0.0);
+    let s = r.meta.shutter.unwrap_or(0.0);
+    let shutter_risk = f > 0.0 && s > 0.0 && s > 1.0 / (1.5 * f);
+    let directional_anisotropy =
+        r.pixels.tiles >= 5 && r.pixels.anisotropy >= 2.6 && r.pixels.coherence >= 0.75;
+    if (shutter_risk && directional_anisotropy)
+        || r.flags
+            .iter()
+            .any(|fl| fl.starts_with("Possible motion blur"))
+    {
+        causes.push(BlurCause::MotionBlur);
+    }
+
+    let closed = closed_eye_faces(r);
+    let has_blink_flag = r
+        .flags
+        .iter()
+        .any(|fl| fl.starts_with("Likely both eyes closed") || fl.starts_with("GROUP_BLINK"));
+    if r.faces >= 2 && (!closed.is_empty() || r.flags.iter().any(|fl| fl.starts_with("GROUP_BLINK"))) {
+        causes.push(BlurCause::GroupBlink);
+    } else if !closed.is_empty() || has_blink_flag {
+        causes.push(BlurCause::Blink);
+    }
+
+    let has_scored_eye = r.eyes.iter().any(|e| e.score.is_some_and(f64::is_finite));
+    let low_texture = r.pixels.tiles == 0
+        && r.native.iter().all(|m| m.tiles < 2)
+        && !has_scored_eye;
+    let insufficient_reason = r.reason.to_ascii_lowercase().contains("insufficient")
+        || r.reason.to_ascii_lowercase().contains("no reliable textured");
+    if (low_texture || insufficient_reason) && !causes.contains(&BlurCause::MotionBlur) {
+        causes.push(BlurCause::LowContrast);
+    }
+
+    let eye_soft = has_scored_eye
+        && r.eyes
+            .iter()
+            .filter_map(|e| e.score)
+            .fold(0.0_f64, f64::max)
+            < low;
+    let broad_native = r.native.iter().any(|m| {
+        m.edge
+            .as_ref()
+            .is_some_and(|e| e.is_informative() && e.p25.unwrap_or(0.0) >= 4.5)
+            || m.score.is_some_and(|sc| sc <= 1.14)
+    });
+    let missed_focus = r
+        .flags
+        .iter()
+        .any(|fl| fl.starts_with("Possible missed focus"));
+    if eye_soft || broad_native || missed_focus || r.status == Status::Blur {
+        causes.push(BlurCause::OutOfFocus);
+    }
+
+    if causes.is_empty() {
+        causes.push(BlurCause::OutOfFocus);
+    }
+    causes
 }
 
 /// Port of `focus_overlay(native, limit=1000)`.
@@ -420,6 +500,114 @@ pub fn focus_overlay(native: &NativeImage, limit: u32) -> RgbImage {
         let g = (0.68 * p[1] as f32 + 0.32 * t[1] as f32).round().clamp(0.0, 255.0) as u8;
         let b = (0.68 * p[2] as f32 + 0.32 * t[2] as f32).round().clamp(0.0, 255.0) as u8;
         out.put_pixel(px, py, image::Rgb([r, g, b]));
+    }
+    out
+}
+
+/// RGB histogram + highlight/shadow clipping statistics (inspired by Oculante/RawTherapee).
+#[derive(Debug, Clone)]
+pub struct RgbHistogram {
+    pub r: [u32; 256],
+    pub g: [u32; 256],
+    pub b: [u32; 256],
+    pub highlight_clip_pct: f32,
+    pub shadow_clip_pct: f32,
+}
+
+impl Default for RgbHistogram {
+    fn default() -> Self {
+        Self {
+            r: [0; 256],
+            g: [0; 256],
+            b: [0; 256],
+            highlight_clip_pct: 0.0,
+            shadow_clip_pct: 0.0,
+        }
+    }
+}
+
+/// Clean-room RGB histogram & highlight (>=252) / crushed shadow (<=3) clipping computation.
+pub fn compute_rgb_histogram(rgb: &RgbImage) -> RgbHistogram {
+    let mut hist = RgbHistogram::default();
+    let total = (rgb.width() as usize * rgb.height() as usize).max(1) as f32;
+    let mut hi = 0u32;
+    let mut lo = 0u32;
+    for p in rgb.pixels() {
+        let [rv, gv, bv] = p.0;
+        hist.r[rv as usize] += 1;
+        hist.g[gv as usize] += 1;
+        hist.b[bv as usize] += 1;
+        if rv >= 252 || gv >= 252 || bv >= 252 {
+            hi += 1;
+        }
+        if rv <= 3 && gv <= 3 && bv <= 3 {
+            lo += 1;
+        }
+    }
+    hist.highlight_clip_pct = (hi as f32 / total) * 100.0;
+    hist.shadow_clip_pct = (lo as f32 / total) * 100.0;
+    hist
+}
+
+/// Clean-room Focus Peaking overlay (inspired by Darktable's focus peaking concept):
+/// computes 3x3 Sobel gradient magnitude on luminance and highlights the sharpest focal-plane
+/// edges above max(90.0, p94) in neon magenta-red.
+pub fn apply_focus_peaking(rgb: &RgbImage) -> RgbImage {
+    let (w, h) = (rgb.width() as usize, rgb.height() as usize);
+    if w < 3 || h < 3 {
+        return rgb.clone();
+    }
+    let mut luma = Vec::with_capacity(w * h);
+    for p in rgb.pixels() {
+        luma.push(0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32);
+    }
+    let (dx, dy) = sobel_3x3(&luma, w, h, 1.0);
+    let mut mag = vec![0.0_f32; w * h];
+    let mut samples = Vec::with_capacity((w * h) / 4 + 1);
+    for y in 1..(h - 1) {
+        for x in 1..(w - 1) {
+            let i = y * w + x;
+            let m = dx[i].hypot(dy[i]);
+            mag[i] = m;
+            if x.is_multiple_of(2) && y.is_multiple_of(2) && m > 12.0 {
+                samples.push(m);
+            }
+        }
+    }
+    let thresh = if samples.len() >= 16 {
+        90.0_f32.max(percentile_f32(&samples, 94.0) as f32)
+    } else {
+        90.0
+    };
+
+    let mut out = rgb.clone();
+    for y in 1..(h - 1) {
+        for x in 1..(w - 1) {
+            let m = mag[y * w + x];
+            if m >= thresh {
+                let p = out.get_pixel(x as u32, y as u32);
+                let blend = ((m - thresh) / thresh.max(1.0)).clamp(0.45, 0.90);
+                let inv = 1.0 - blend;
+                let nr = (p[0] as f32 * inv + 255.0 * blend).round() as u8;
+                let ng = (p[1] as f32 * inv + 45.0 * blend).round() as u8;
+                let nb = (p[2] as f32 * inv + 115.0 * blend).round() as u8;
+                out.put_pixel(x as u32, y as u32, image::Rgb([nr, ng, nb]));
+            }
+        }
+    }
+    out
+}
+
+/// Highlight overexposed (>=252 on any channel -> red) and crushed shadow (<=3 on all -> blue).
+pub fn apply_clipping_overlay(rgb: &RgbImage) -> RgbImage {
+    let mut out = rgb.clone();
+    for p in out.pixels_mut() {
+        let [rv, gv, bv] = p.0;
+        if rv >= 252 || gv >= 252 || bv >= 252 {
+            p.0 = [255, 35, 35];
+        } else if rv <= 3 && gv <= 3 && bv <= 3 {
+            p.0 = [45, 130, 255];
+        }
     }
     out
 }

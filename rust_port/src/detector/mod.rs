@@ -1,9 +1,11 @@
 //! Pluggable face/landmark and scene object detector + geometry helpers.
 //! Port of `Detector`, `unique_faces`, `inside_face`, `scene_candidates`, and `analyze_pixels`.
 
-use crate::image_io::{hash_image, read_exif_metadata, NativeImage};
+use crate::image_io::{hash_image, phash_image, read_exif_metadata, NativeImage};
 use crate::metrics::eye::{classify_eyes, measure_eye};
-use crate::metrics::pixel::{evidence_flags, pixel_features, region_measure, region_state, tiles_for};
+use crate::metrics::pixel::{
+    diagnose_blur_causes, evidence_flags, pixel_features, region_measure, region_state, tiles_for,
+};
 use crate::policy::{v8, v9};
 use crate::types::{Box2D, EvalMode, PhotoResult, SceneInfo, SceneKind, Status};
 use image::RgbImage;
@@ -47,6 +49,25 @@ pub trait Detector: Send + Sync {
     fn warning(&self) -> &str {
         ""
     }
+}
+
+/// Modular output from an eye-landmark refiner stage (e.g., PFLD-106 or future Apache-2.0 models).
+#[derive(Debug, Clone)]
+pub struct RefinedEyeLandmarks {
+    pub landmarks: Vec<(f64, f64)>,
+    pub blendshapes: HashMap<String, f64>,
+}
+
+/// Pluggable eye-landmark refiner trait so alternative Apache-2.0 / MIT ONNX eye models
+/// can be swapped into the detection pipeline without refactoring focus scoring.
+pub trait EyeLandmarkRefiner: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn refine_face(
+        &self,
+        rgb: &RgbImage,
+        bbox: Box2D,
+        keypoints: &[(f32, f32); 5],
+    ) -> Option<RefinedEyeLandmarks>;
 }
 
 /// Built-in standalone CPU fallback detector when no external ONNX models are loaded.
@@ -351,6 +372,7 @@ pub fn reclassify(r: &mut PhotoResult, low: f64, high: f64) {
     if !r.manual_region && r.scene.engine == 9 {
         r.flags = evidence_flags(r);
         v9::decide(r, lo, hi);
+        r.blur_causes = diagnose_blur_causes(r, lo);
         return;
     }
     if !r.manual_region {
@@ -359,7 +381,14 @@ pub fn reclassify(r: &mut PhotoResult, low: f64, high: f64) {
             r.reason.push_str("; ");
             r.reason.push_str(&r.flags.join("; "));
         }
-        if r.faces == 1
+        if r.faces >= 2 && !crate::metrics::pixel::closed_eye_faces(r).is_empty() {
+            if r.status == Status::Sharp {
+                r.status = Status::Review;
+            }
+            if !r.reason.contains("GROUP_BLINK") {
+                r.reason.push_str("; GROUP_BLINK");
+            }
+        } else if r.faces == 1
             && r.mode == EvalMode::Eyes
             && r.flags.iter().any(|x| x.starts_with("Likely both eyes closed"))
         {
@@ -389,6 +418,7 @@ pub fn reclassify(r: &mut PhotoResult, low: f64, high: f64) {
             crate::vision::guard(r);
         }
     }
+    r.blur_causes = diagnose_blur_causes(r, lo);
 }
 
 /// Port of `analyze_pixels(rgb, rel, detector, low, high, native=None)`.
@@ -403,6 +433,7 @@ pub fn analyze_pixels(
 ) -> PhotoResult {
     let mut r = PhotoResult::new(rel);
     r.fingerprint = Some(hash_image(rgb));
+    r.phash = Some(phash_image(rgb));
     let w = rgb.width() as i32;
     let h = rgb.height() as i32;
     let owned_native;
@@ -664,8 +695,7 @@ pub fn analyze_pixels(
         let mut retained = Vec::new();
         let mut others = Vec::new();
         for c in candidates {
-            let keep = (c.area as f64) >= 0.35 * main_area
-                || people_list.iter().any(|o| inside_face(c.bbox, o.bbox));
+            let keep = (c.area as f64) >= 0.35 * main_area;
             if keep {
                 retained.push(c);
             } else {

@@ -3,6 +3,7 @@
 //! Runs on full-resolution square face crops detected by YuNet to obtain exact
 //! eyelid contours and compute true geometric Eye Aspect Ratio (EAR) for blink detection.
 
+use crate::detector::{EyeLandmarkRefiner, RefinedEyeLandmarks};
 use crate::metrics::eye::{LEFT_EYE_INDICES, RIGHT_EYE_INDICES};
 use crate::types::Box2D;
 use image::{imageops::FilterType, RgbImage};
@@ -179,6 +180,25 @@ impl PfldLandmarker {
         Some(RefinedEyes {
             landmarks,
             blendshapes,
+        })
+    }
+}
+
+impl EyeLandmarkRefiner for PfldLandmarker {
+    fn name(&self) -> &'static str {
+        "PFLD-106"
+    }
+
+    fn refine_face(
+        &self,
+        rgb: &RgbImage,
+        bbox: Box2D,
+        keypoints: &[(f32, f32); 5],
+    ) -> Option<RefinedEyeLandmarks> {
+        let refined = PfldLandmarker::refine_face(self, rgb, bbox, keypoints)?;
+        Some(RefinedEyeLandmarks {
+            landmarks: refined.landmarks,
+            blendshapes: refined.blendshapes,
         })
     }
 }

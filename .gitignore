@@ -32,3 +32,4 @@ __pycache__/
 
 # Large Python model downloads (rust_port/models/yunet.onnx is kept for cargo build)
 /models/
+legacy_python/models/

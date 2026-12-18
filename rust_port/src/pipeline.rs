@@ -30,6 +30,33 @@ pub struct FileKey {
     pub size: u64,
     pub mtime_ns: u128,
     pub gpu: bool,
+    #[serde(default)]
+    pub settings_hash: u64,
+}
+
+/// Deterministic FNV-1a 64-bit hash of the scan settings that affect raw/AI evidence.
+pub fn compute_settings_hash(
+    ai_mode: AiMode,
+    turbo_preview: bool,
+    vlm_model: &str,
+    gpu: bool,
+) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x100000001b3);
+    };
+    feed(&EVIDENCE_VERSION.to_le_bytes());
+    feed(ai_mode.as_str().as_bytes());
+    feed(&[turbo_preview as u8, gpu as u8]);
+    if ai_mode != AiMode::Fast {
+        feed(vlm_model.as_bytes());
+    }
+    h
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,22 +88,24 @@ struct JsonlRecord {
 
 pub fn load_cache(root: &Path) -> ScanCache {
     let dir = root.join(OUT_DIR);
-    let jsonl_path = dir.join("scan_cache_v10.jsonl");
-    if let Ok(file) = fs::File::open(&jsonl_path) {
-        let mut items = HashMap::new();
-        for line in BufReader::new(file).lines().map_while(Result::ok) {
-            if line.trim().is_empty() {
-                continue;
+    for name in ["scan_cache_v11.jsonl", "scan_cache_v10.jsonl"] {
+        let jsonl_path = dir.join(name);
+        if let Ok(file) = fs::File::open(&jsonl_path) {
+            let mut items = HashMap::new();
+            for line in BufReader::new(file).lines().map_while(Result::ok) {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                if let Ok(rec) = serde_json::from_str::<JsonlRecord>(&line) {
+                    items.insert(rec.entry.result.file.clone(), rec.entry);
+                }
             }
-            if let Ok(rec) = serde_json::from_str::<JsonlRecord>(&line) {
-                items.insert(rec.entry.result.file.clone(), rec.entry);
+            if !items.is_empty() {
+                return ScanCache {
+                    version: CACHE_VERSION.to_string(),
+                    items,
+                };
             }
-        }
-        if !items.is_empty() {
-            return ScanCache {
-                version: CACHE_VERSION.to_string(),
-                items,
-            };
         }
     }
 
@@ -90,10 +119,27 @@ pub fn load_cache(root: &Path) -> ScanCache {
     ScanCache::default()
 }
 
+pub fn clear_cache(root: &Path) -> std::io::Result<()> {
+    let dir = root.join(OUT_DIR);
+    for name in [
+        "scan_cache_v11.jsonl",
+        "scan_cache_v11.tmp",
+        "scan_cache_v10.jsonl",
+        "scan_cache_v10.tmp",
+        "scan_cache_v5.json",
+    ] {
+        let p = dir.join(name);
+        if p.exists() {
+            fs::remove_file(p)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn append_cache_entry(root: &Path, entry: &CacheEntry) -> std::io::Result<()> {
     let dir = root.join(OUT_DIR);
     fs::create_dir_all(&dir)?;
-    let p = dir.join("scan_cache_v10.jsonl");
+    let p = dir.join("scan_cache_v11.jsonl");
     let mut f = OpenOptions::new().create(true).append(true).open(p)?;
     let rec = JsonlRecord {
         version: CACHE_VERSION.to_string(),
@@ -107,8 +153,8 @@ pub fn append_cache_entry(root: &Path, entry: &CacheEntry) -> std::io::Result<()
 pub fn save_cache(root: &Path, cache: &ScanCache) -> std::io::Result<()> {
     let dir = root.join(OUT_DIR);
     fs::create_dir_all(&dir)?;
-    let p = dir.join("scan_cache_v10.jsonl");
-    let tmp = dir.join("scan_cache_v10.tmp");
+    let p = dir.join("scan_cache_v11.jsonl");
+    let tmp = dir.join("scan_cache_v11.tmp");
     {
         let mut f = fs::File::create(&tmp)?;
         for entry in cache.items.values() {
@@ -124,7 +170,7 @@ pub fn save_cache(root: &Path, cache: &ScanCache) -> std::io::Result<()> {
     Ok(())
 }
 
-pub fn file_key(path: &Path, gpu: bool) -> std::io::Result<FileKey> {
+pub fn file_key(path: &Path, gpu: bool, settings_hash: u64) -> std::io::Result<FileKey> {
     let meta = fs::metadata(path)?;
     let mtime_ns = meta
         .modified()?
@@ -135,7 +181,60 @@ pub fn file_key(path: &Path, gpu: bool) -> std::io::Result<FileKey> {
         size: meta.len(),
         mtime_ns,
         gpu,
+        settings_hash,
     })
+}
+
+/// Instant session restore for GUI/reopen: loads valid cached `v11` entries matching path, size,
+/// mtime, and settings hash without rescanning unchanged files, restoring manual decisions too.
+#[allow(clippy::too_many_arguments)]
+pub fn restore_session_from_cache(
+    root: &Path,
+    recursive: bool,
+    settings_hash: u64,
+    low: f64,
+    high: f64,
+    adaptive: bool,
+    blink_review: bool,
+    blink_reject: bool,
+) -> Option<(Vec<PhotoResult>, ScanCache, usize)> {
+    let paths = image_paths(root, recursive);
+    if paths.is_empty() {
+        return None;
+    }
+    let cache = load_cache(root);
+    if cache.items.is_empty() {
+        return None;
+    }
+    let mut restored = Vec::new();
+    for p in &paths {
+        let rel = p
+            .strip_prefix(root)
+            .unwrap_or(p)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let Ok(key) = file_key(p, false, settings_hash) else {
+            continue;
+        };
+        if let Some(entry) = cache.items.get(&rel) {
+            if entry.key == key && entry.result.evidence_version == EVIDENCE_VERSION {
+                let mut r = entry.result.clone();
+                if r.status != Status::Error {
+                    r.adaptive = adaptive;
+                    r.blink_review = blink_review;
+                    r.blink_reject = blink_reject;
+                    reclassify(&mut r, low, high);
+                    r.cache_hit = true;
+                }
+                restored.push(r);
+            }
+        }
+    }
+    if restored.is_empty() {
+        return None;
+    }
+    group_bursts(&mut restored);
+    Some((restored, cache, paths.len()))
 }
 
 pub fn image_paths(root: &Path, recursive: bool) -> Vec<PathBuf> {
@@ -200,19 +299,21 @@ pub fn group_bursts(results: &mut [PhotoResult]) {
         r.burst_score = None;
     }
 
-    let mut ordered: Vec<(usize, NaiveDateTime, String, u64)> = results
+    type BurstItem = (usize, NaiveDateTime, String, u64, Option<u64>);
+
+    let mut ordered: Vec<BurstItem> = results
         .iter()
         .enumerate()
         .filter_map(|(i, r)| {
             let fp = r.fingerprint?;
             let dt = NaiveDateTime::parse_from_str(&r.captured, "%Y-%m-%dT%H:%M:%S").ok()?;
-            Some((i, dt, r.file.clone(), fp))
+            Some((i, dt, r.file.clone(), fp, r.phash))
         })
         .collect();
 
     ordered.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
 
-    let mut groups: Vec<Vec<(usize, NaiveDateTime, String, u64)>> = Vec::new();
+    let mut groups: Vec<Vec<BurstItem>> = Vec::new();
     for item in ordered {
         if let Some(last_group) = groups.last_mut() {
             let prev = last_group.last().unwrap();
@@ -222,12 +323,21 @@ pub fn group_bursts(results: &mut [PhotoResult]) {
             let same_dir = Path::new(&item.2).parent() == Path::new(&prev.2).parent();
             let dist_prev = (item.3 ^ prev.3).count_ones();
             let dist_first = (item.3 ^ first.3).count_ones();
-            if same_dir
-                && (0.0..=3.0).contains(&dt)
+            let phash_ok = match (item.4, prev.4) {
+                (Some(a), Some(b)) => (a ^ b).count_ones() <= 6,
+                _ => true,
+            };
+            let tight_burst = (0.0..=3.0).contains(&dt)
                 && span <= 8.0
                 && dist_prev <= 8
-                && dist_first <= 10
-            {
+                && dist_first <= 10;
+            // Czkawka-inspired perceptual hash grouping handles variable shutter intervals
+            let perceptual_burst = (0.0..=8.0).contains(&dt)
+                && span <= 20.0
+                && dist_prev <= 5
+                && dist_first <= 7
+                && phash_ok;
+            if same_dir && (tight_burst || perceptual_burst) {
                 last_group.push(item);
                 continue;
             }
@@ -242,13 +352,13 @@ pub fn group_bursts(results: &mut [PhotoResult]) {
         }
         n += 1;
         let label = format!("B{n:03}");
-        for &(idx, _, _, _) in &group {
+        for &(idx, _, _, _, _) in &group {
             results[idx].group = label.clone();
             results[idx].burst_score = Some(compute_burst_score(&results[idx]));
         }
         let eligible: Vec<(usize, f64, EvalMode)> = group
             .iter()
-            .filter_map(|&(idx, _, _, _)| {
+            .filter_map(|&(idx, _, _, _, _)| {
                 let r = &results[idx];
                 (r.final_status() == Status::Sharp)
                     .then(|| (idx, r.burst_score.unwrap_or(0.0), r.mode))
@@ -349,7 +459,12 @@ pub fn run_scan(
     mut on_event: Option<&mut dyn FnMut(ScanEvent)>,
 ) -> Result<ScanOutput, String> {
     let t_start = Instant::now();
-    let mut cache = load_cache(&cfg.root);
+    let settings_hash = compute_settings_hash(cfg.ai_mode, cfg.turbo_preview, &cfg.vlm_model, cfg.gpu);
+    let mut cache = if cfg.reuse_cache {
+        load_cache(&cfg.root)
+    } else {
+        ScanCache::default()
+    };
     let mut paths = image_paths(&cfg.root, cfg.recursive);
     let available_photos = paths.len();
     if let Some(lim) = cfg.scan_limit {
@@ -396,7 +511,7 @@ pub fn run_scan(
                             .unwrap_or(p)
                             .to_string_lossy()
                             .replace('\\', "/");
-                        let key = match file_key(p, cfg.gpu) {
+                        let key = match file_key(p, cfg.gpu, settings_hash) {
                             Ok(k) => k,
                             Err(e) => {
                                 let mut err = PhotoResult::new(&rel);
@@ -423,10 +538,12 @@ pub fn run_scan(
                                 let mode_ok = r.scene.ai_mode == Some(cfg.ai_mode);
                                 let decode_ok = if is_raw_path(p) {
                                     if cfg.turbo_preview {
-                                        r.decode == "Turbo NEF Preview"
+                                        r.decode == "Turbo RAW Preview"
+                                            || r.decode == "Turbo NEF Preview"
                                             || r.decode == "16-bit fast RAW"
                                     } else {
                                         r.decode != "Turbo NEF Preview"
+                                            && r.decode != "Turbo RAW Preview"
                                     }
                                 } else {
                                     true

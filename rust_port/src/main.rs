@@ -4,7 +4,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 use portrait_focus::detector::default_detector;
 use portrait_focus::export::{write_results, ExportCopyMode};
 use portrait_focus::learning::Learning;
-use portrait_focus::pipeline::{benchmark_decode, image_paths, run_scan, ScanConfig};
+use portrait_focus::pipeline::{
+    benchmark_decode, clear_cache, image_paths, run_scan, ScanConfig,
+};
 use portrait_focus::types::{AiMode, RAW_EXTS, DEFAULT_HIGH, DEFAULT_LOW};
 use portrait_focus::ui::PortraitFocusApp;
 use portrait_focus::vision::MODEL as DEFAULT_VLM_MODEL;
@@ -13,8 +15,8 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(
     name = "portrait_focus",
-    version = "10.1.0",
-    about = "Portrait Focus v10.1 — Standalone high-performance portrait culling suite"
+    version = "11.0.0",
+    about = "Portrait Focus v11.0 — Standalone high-performance portrait culling suite"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -58,6 +60,8 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         no_cache: bool,
         #[arg(long, default_value_t = false)]
+        rescan: bool,
+        #[arg(long, default_value_t = false)]
         turbo: bool,
         #[arg(long, default_value = DEFAULT_VLM_MODEL)]
         vlm_model: String,
@@ -97,6 +101,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             recursive,
             limit,
             no_cache,
+            rescan,
             turbo,
             vlm_model,
             export_keep,
@@ -111,6 +116,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .join("PortraitFocus");
             let mut learning = Learning::load(app_data.join("learning.json"));
             let det = default_detector();
+            if rescan {
+                let _ = clear_cache(&folder);
+            }
             let cfg = ScanConfig {
                 root: folder.clone(),
                 recursive,
@@ -120,7 +128,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 workers,
                 ai_mode: ai_mode.into(),
                 scan_limit: limit,
-                reuse_cache: !no_cache,
+                reuse_cache: !no_cache && !rescan,
                 adaptive: true,
                 blink_review: true,
                 blink_reject: false,

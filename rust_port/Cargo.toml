@@ -1,11 +1,15 @@
 [package]
 name = "portrait_focus"
-version = "10.1.0"
+version = "11.0.0"
 edition = "2021"
-description = "Portrait Focus v10.0 — Standalone high-performance portrait culling suite"
+license = "MIT"
+description = "Portrait Focus v11.0 — Standalone high-performance portrait culling suite"
 
 [dependencies]
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff", "webp", "bmp"] }
+zune-jpeg = "0.5"
+fast_image_resize = "5"
+image_hasher = "3"
 kamadak-exif = "0.5"
 rawloader = "0.37"
 imagepipe = "0.5"

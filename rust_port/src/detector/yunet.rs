@@ -7,7 +7,7 @@
 //! synthesised from faces because no person detector is bundled.
 
 use crate::detector::pfld::PfldLandmarker;
-use crate::detector::{DetectedFace, DetectedObject, DetectionOutput, Detector};
+use crate::detector::{DetectedFace, DetectedObject, DetectionOutput, Detector, EyeLandmarkRefiner};
 use crate::metrics::eye::{LEFT_EYE_INDICES, RIGHT_EYE_INDICES};
 use crate::types::Box2D;
 use image::{imageops::FilterType, RgbImage};
@@ -38,11 +38,18 @@ pub struct YuNetDetector {
     plan: Arc<Plan>,
     /// Output index for each of: cls, obj, bbox, kps at strides 8/16/32.
     order: HashMap<String, usize>,
-    pfld: Option<PfldLandmarker>,
+    refiner: Option<Box<dyn EyeLandmarkRefiner>>,
 }
 
 impl YuNetDetector {
     pub fn new() -> Result<Self, String> {
+        let pfld: Option<Box<dyn EyeLandmarkRefiner>> = PfldLandmarker::new()
+            .ok()
+            .map(|p| Box::new(p) as Box<dyn EyeLandmarkRefiner>);
+        Self::with_refiner(pfld)
+    }
+
+    pub fn with_refiner(refiner: Option<Box<dyn EyeLandmarkRefiner>>) -> Result<Self, String> {
         let inference = tract_onnx::onnx()
             .model_for_read(&mut Cursor::new(MODEL_BYTES))
             .map_err(|e| e.to_string())?
@@ -70,11 +77,10 @@ impl YuNetDetector {
                 return Err(format!("YuNet output '{key}' not found: {order:?}"));
             }
         }
-        let pfld = PfldLandmarker::new().ok();
         Ok(Self {
             plan,
             order,
-            pfld,
+            refiner,
         })
     }
 
@@ -281,7 +287,7 @@ impl Detector for YuNetDetector {
             let eye_mid_x = 0.5 * (f.kps[0].0 + f.kps[1].0);
             let ipd = ((f.kps[1].0 - f.kps[0].0).hypot(f.kps[1].1 - f.kps[0].1)).max(1.0);
             let yaw_asymmetry = Some(((f.kps[2].0 - eye_mid_x).abs() / ipd) as f64);
-            let (landmarks, blendshapes) = if let Some(refiner) = &self.pfld {
+            let (landmarks, blendshapes) = if let Some(refiner) = &self.refiner {
                 if let Some(refined) = refiner.refine_face(rgb, bbox, &f.kps) {
                     (refined.landmarks, refined.blendshapes)
                 } else {
@@ -297,8 +303,12 @@ impl Detector for YuNetDetector {
                 yaw_asymmetry,
             });
         }
-        let dev = if self.pfld.is_some() {
-            "YuNet + PFLD-106 two-stage face/eye detector (embedded, CPU)"
+        let dev = if let Some(refiner) = &self.refiner {
+            if refiner.name() == "PFLD-106" {
+                "YuNet + PFLD-106 two-stage face/eye detector (embedded, CPU)"
+            } else {
+                "YuNet + Modular eye refiner (embedded, CPU)"
+            }
         } else {
             "YuNet face detector (embedded, smart 1-pass CPU)"
         };
@@ -312,8 +322,12 @@ impl Detector for YuNetDetector {
     }
 
     fn device_name(&self) -> &str {
-        if self.pfld.is_some() {
-            "YuNet + PFLD-106 two-stage face/eye detector (embedded, CPU)"
+        if let Some(refiner) = &self.refiner {
+            if refiner.name() == "PFLD-106" {
+                "YuNet + PFLD-106 two-stage face/eye detector (embedded, CPU)"
+            } else {
+                "YuNet + Modular eye refiner (embedded, CPU)"
+            }
         } else {
             "YuNet face detector (embedded, smart 1-pass CPU)"
         }

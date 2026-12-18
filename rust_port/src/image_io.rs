@@ -4,13 +4,23 @@
 
 use crate::types::{ExifMeta, RAW_EXTS};
 use chrono::NaiveDateTime;
+use fast_image_resize::{
+    images::{Image, ImageRef},
+    pixels::PixelType,
+    FilterType as FirFilter, ResizeAlg, ResizeOptions, Resizer,
+};
 use image::{imageops::FilterType, DynamicImage, ImageFormat, RgbImage};
+use image_hasher::{HashAlg, HasherConfig};
 use rayon::prelude::*;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::OnceLock;
 use thiserror::Error;
+use zune_jpeg::zune_core::{
+    bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions,
+};
+use zune_jpeg::JpegDecoder;
 
 #[derive(Debug, Error)]
 pub enum ImageError {
@@ -116,12 +126,26 @@ pub fn apply_exif_orientation(im: DynamicImage, orientation: u32) -> DynamicImag
     }
 }
 
+fn read_exif_container(path: &Path) -> Option<exif::Exif> {
+    if let Ok(file) = File::open(path) {
+        let mut reader = BufReader::new(file);
+        if let Ok(exif) = exif::Reader::new().read_from_container(&mut reader) {
+            return Some(exif);
+        }
+    }
+    if is_raw_path(path) {
+        if let Some(bytes) = extract_embedded_jpeg_bytes(path) {
+            let mut cur = std::io::Cursor::new(&bytes);
+            if let Ok(exif) = exif::Reader::new().read_from_container(&mut cur) {
+                return Some(exif);
+            }
+        }
+    }
+    None
+}
+
 fn read_exif_orientation(path: &Path) -> u32 {
-    let Ok(file) = File::open(path) else {
-        return 1;
-    };
-    let mut reader = BufReader::new(file);
-    let Ok(exif) = exif::Reader::new().read_from_container(&mut reader) else {
+    let Some(exif) = read_exif_container(path) else {
         return 1;
     };
     exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY)
@@ -383,11 +407,39 @@ pub fn fast_decode_raw(raw: &rawloader::RawImage) -> Option<NativeImage> {
     })
 }
 
-/// Extract the largest embedded JPEG preview stream from a TIFF-based RAW file (NEF/CR2/DNG/ARW/etc.)
-/// by walking IFDs/SubIFDs directly and reading only the JPEG bytes (~30-50 ms instead of 3.5s RAW decode).
+/// Clean-room pure-Rust extractor for the largest embedded JPEG preview stream across RAW formats:
+/// - Fujifilm `.RAF` (`FUJIFILMCCD-RAW` header -> big-endian JPEG offset/length at bytes 84..92)
+/// - TIFF/IFD-based RAWs (`.NEF`, `.ARW`, `.CR2`, `.DNG`, `.NRW`, `.RW2`) by walking IFDs/SubIFDs directly.
 pub fn extract_embedded_jpeg_bytes(path: &Path) -> Option<Vec<u8>> {
     let mut f = File::open(path).ok()?;
     let file_len = f.metadata().ok()?.len();
+
+    // Clean-room Fujifilm .RAF container check (`FUJIFILMCCD-RAW ` magic at byte 0)
+    let mut magic16 = [0u8; 16];
+    if file_len >= 96 && f.read_exact(&mut magic16).is_ok() && &magic16 == b"FUJIFILMCCD-RAW " {
+        let mut raf_dir = [0u8; 8];
+        if f.seek(SeekFrom::Start(84)).is_ok() && f.read_exact(&mut raf_dir).is_ok() {
+            let jpg_off = u32::from_be_bytes([raf_dir[0], raf_dir[1], raf_dir[2], raf_dir[3]]) as u64;
+            let jpg_len = u32::from_be_bytes([raf_dir[4], raf_dir[5], raf_dir[6], raf_dir[7]]) as u64;
+            if (16_384..=40 * 1024 * 1024).contains(&jpg_len)
+                && jpg_off + jpg_len <= file_len
+                && f.seek(SeekFrom::Start(jpg_off)).is_ok()
+            {
+                let mut soi = [0u8; 2];
+                if f.read_exact(&mut soi).is_ok() && soi == [0xFF, 0xD8] {
+                    let mut buf = vec![0u8; jpg_len as usize];
+                    buf[0..2].copy_from_slice(&soi);
+                    if f.read_exact(&mut buf[2..]).is_ok() {
+                        return Some(buf);
+                    }
+                }
+            }
+        }
+    }
+
+    if f.seek(SeekFrom::Start(0)).is_err() {
+        return None;
+    }
     let mut hdr = [0u8; 8];
     f.read_exact(&mut hdr).ok()?;
     let le = match &hdr[0..2] {
@@ -409,7 +461,9 @@ pub fn extract_embedded_jpeg_bytes(path: &Path) -> Option<Vec<u8>> {
             u32::from_be_bytes([b[0], b[1], b[2], b[3]])
         }
     };
-    if u16_at(&hdr[2..4]) != 42 {
+    // TIFF magic 42 (NEF/CR2/ARW/DNG/NRW) or Panasonic RW2 magic 85 (0x0055)
+    let magic_id = u16_at(&hdr[2..4]);
+    if magic_id != 42 && magic_id != 85 {
         return None;
     }
 
@@ -460,6 +514,10 @@ pub fn extract_embedded_jpeg_bytes(path: &Path) -> Option<Vec<u8>> {
                 279 if cnt == 1 => strip_len = Some(scalar as u64),
                 513 if cnt == 1 => jpg_off = Some(scalar as u64),
                 514 if cnt == 1 => jpg_len = Some(scalar as u64),
+                // Panasonic RW2 embedded JPEG tag (0x002E / 46) when inline length/bytes are stored
+                46 if cnt > 16_384 && (val_inline as u64) + (cnt as u64) <= file_len => {
+                    candidates.push((val_inline as u64, cnt as u64));
+                }
                 330 => {
                     // SubIFDs
                     if cnt == 1 {
@@ -475,9 +533,6 @@ pub fn extract_embedded_jpeg_bytes(path: &Path) -> Option<Vec<u8>> {
                         }
                     }
                 }
-                34665 => {
-                    // ExifIFD sometimes links MakerNote or previews, harmless to skip or check
-                }
                 _ => {}
             }
         }
@@ -488,12 +543,12 @@ pub fn extract_embedded_jpeg_bytes(path: &Path) -> Option<Vec<u8>> {
         }
 
         if let (Some(o), Some(l)) = (jpg_off, jpg_len) {
-            if l >= 32_768 && o + l <= file_len {
+            if l >= 16_384 && o + l <= file_len {
                 candidates.push((o, l));
             }
         }
         if let (Some(o), Some(l)) = (strip_off, strip_len) {
-            if l >= 32_768 && o + l <= file_len && matches!(compression, 6 | 7 | 0) {
+            if l >= 16_384 && o + l <= file_len && matches!(compression, 6 | 7 | 0) {
                 candidates.push((o, l));
             }
         }
@@ -520,28 +575,68 @@ pub fn extract_embedded_jpeg_bytes(path: &Path) -> Option<Vec<u8>> {
     None
 }
 
-/// Fast preview RGB decode: reads the embedded 24MP/large JPEG preview for RAW files (~40 ms),
+/// Fast SIMD JPEG decoding via `zune-jpeg`, with safe fallback to the `image` crate decoder
+/// on edge-case JPEGs (e.g., CMYK or non-standard markers).
+pub fn decode_jpeg_fast(bytes: &[u8]) -> Result<RgbImage, ImageError> {
+    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+    if let Ok(pixels) = decoder.decode() {
+        if let Some(info) = decoder.info() {
+            let w = info.width as u32;
+            let h = info.height as u32;
+            let expected = w as usize * h as usize * 3;
+            if w > 0 && h > 0 && pixels.len() == expected {
+                if let Some(im) = RgbImage::from_raw(w, h, pixels) {
+                    return Ok(im);
+                }
+            }
+        }
+    }
+    let fallback = image::load_from_memory_with_format(bytes, ImageFormat::Jpeg)?;
+    Ok(fallback.to_rgb8())
+}
+
+fn is_jpeg_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "jpg" | "jpeg"))
+}
+
+fn open_standard_oriented_rgb(path: &Path) -> Result<RgbImage, ImageError> {
+    let orient = read_exif_orientation(path);
+    let rgb = if is_jpeg_path(path) {
+        let bytes = std::fs::read(path)?;
+        decode_jpeg_fast(&bytes)?
+    } else {
+        image::open(path)?.to_rgb8()
+    };
+    if orient <= 1 {
+        Ok(rgb)
+    } else {
+        Ok(apply_exif_orientation(DynamicImage::ImageRgb8(rgb), orient).to_rgb8())
+    }
+}
+
+/// Fast preview RGB decode: reads the embedded 24MP/large JPEG preview for RAW files (~30-40 ms),
 /// falling back to `read_native` if no embedded JPEG preview is present.
 pub fn read_preview_rgb(path: &Path) -> Result<RgbImage, ImageError> {
     if is_raw_path(path) {
         if let Some(bytes) = extract_embedded_jpeg_bytes(path) {
-            if let Ok(im) = image::load_from_memory_with_format(&bytes, ImageFormat::Jpeg) {
+            if let Ok(im) = decode_jpeg_fast(&bytes) {
                 let orient = read_exif_orientation(path);
                 let portrait_orient = matches!(orient, 5..=8);
                 // Only rotate if the embedded preview isn't already portrait-oriented
                 let rgb = if portrait_orient && im.width() > im.height() {
-                    apply_exif_orientation(im, orient).to_rgb8()
+                    apply_exif_orientation(DynamicImage::ImageRgb8(im), orient).to_rgb8()
                 } else {
-                    im.to_rgb8()
+                    im
                 };
                 return Ok(rgb);
             }
         }
         return Ok(read_native(path)?.to_display_rgb());
     }
-    let orient = read_exif_orientation(path);
-    let im = image::open(path)?;
-    Ok(apply_exif_orientation(im, orient).to_rgb8())
+    open_standard_oriented_rgb(path)
 }
 
 /// Read image for scanning: uses fast embedded JPEG preview in Turbo mode, or full 16-bit RAW demosaic.
@@ -549,15 +644,15 @@ pub fn read_for_scan(path: &Path, turbo_preview: bool) -> Result<(NativeImage, &
     if is_raw_path(path) {
         if turbo_preview {
             if let Some(bytes) = extract_embedded_jpeg_bytes(path) {
-                if let Ok(im) = image::load_from_memory_with_format(&bytes, ImageFormat::Jpeg) {
+                if let Ok(im) = decode_jpeg_fast(&bytes) {
                     let orient = read_exif_orientation(path);
                     let portrait_orient = matches!(orient, 5..=8);
                     let rgb = if portrait_orient && im.width() > im.height() {
-                        apply_exif_orientation(im, orient).to_rgb8()
+                        apply_exif_orientation(DynamicImage::ImageRgb8(im), orient).to_rgb8()
                     } else {
-                        im.to_rgb8()
+                        im
                     };
-                    return Ok((NativeImage::U8(rgb), "Turbo NEF Preview"));
+                    return Ok((NativeImage::U8(rgb), "Turbo RAW Preview"));
                 }
             }
         }
@@ -599,32 +694,56 @@ pub fn read_native(path: &Path) -> Result<NativeImage, ImageError> {
         }
     }
 
-    let orient = read_exif_orientation(path);
-    let im = image::open(path)?;
-    let im = apply_exif_orientation(im, orient).to_rgb8();
-    Ok(NativeImage::U8(im))
+    Ok(NativeImage::U8(open_standard_oriented_rgb(path)?))
 }
 
-/// Port of `resized(rgb, limit)`.
+/// SIMD-accelerated RGB resize via `fast_image_resize`, with fallback to `image::imageops::resize`.
+pub fn resize_rgb_simd(rgb: &RgbImage, dst_w: u32, dst_h: u32, high_quality: bool) -> RgbImage {
+    let (src_w, src_h) = (rgb.width(), rgb.height());
+    let dst_w = dst_w.max(1);
+    let dst_h = dst_h.max(1);
+    if src_w == 0 || src_h == 0 || (src_w == dst_w && src_h == dst_h) {
+        return rgb.clone();
+    }
+    if let Ok(src_view) = ImageRef::new(src_w, src_h, rgb.as_raw(), PixelType::U8x3) {
+        let mut dst_img = Image::new(dst_w, dst_h, PixelType::U8x3);
+        let alg = if high_quality {
+            ResizeAlg::Convolution(FirFilter::Lanczos3)
+        } else {
+            ResizeAlg::Convolution(FirFilter::Bilinear)
+        };
+        let opts = ResizeOptions::new().resize_alg(alg);
+        let mut resizer = Resizer::new();
+        if resizer.resize(&src_view, &mut dst_img, &opts).is_ok() {
+            if let Some(out) = RgbImage::from_raw(dst_w, dst_h, dst_img.into_vec()) {
+                return out;
+            }
+        }
+    }
+    let filter = if high_quality {
+        FilterType::Lanczos3
+    } else {
+        FilterType::Triangle
+    };
+    image::imageops::resize(rgb, dst_w, dst_h, filter)
+}
+
+/// Port of `resized(rgb, limit)` accelerated with SIMD `fast_image_resize`.
 pub fn resized_rgb(rgb: &RgbImage, limit: u32) -> RgbImage {
     let (w, h) = (rgb.width(), rgb.height());
     let max_dim = w.max(h);
-    if max_dim <= limit || max_dim == 0 {
+    if max_dim <= limit || max_dim == 0 || limit == 0 {
         return rgb.clone();
     }
     let s = limit as f64 / max_dim as f64;
     let nw = (w as f64 * s).round().max(1.0) as u32;
     let nh = (h as f64 * s).round().max(1.0) as u32;
-    image::imageops::resize(rgb, nw, nh, FilterType::Triangle)
+    resize_rgb_simd(rgb, nw, nh, false)
 }
 
 /// Port of `captured(path)`.
 pub fn read_captured(path: &Path) -> String {
-    let Ok(file) = File::open(path) else {
-        return String::new();
-    };
-    let mut reader = BufReader::new(file);
-    let Ok(exif) = exif::Reader::new().read_from_container(&mut reader) else {
+    let Some(exif) = read_exif_container(path) else {
         return String::new();
     };
     let field = exif
@@ -680,25 +799,22 @@ fn exif_str(exif: &exif::Exif, tag: exif::Tag) -> Option<String> {
 /// Port of `pro_features.metadata(path)`.
 pub fn read_exif_metadata(path: &Path) -> ExifMeta {
     let mut out = ExifMeta::default();
-    if let Ok(file) = File::open(path) {
-        let mut reader = BufReader::new(file);
-        if let Ok(exif) = exif::Reader::new().read_from_container(&mut reader) {
-            out.camera = exif_str(&exif, exif::Tag::Model);
-            out.make = exif_str(&exif, exif::Tag::Make);
-            out.lens_model = exif_str(&exif, exif::Tag::LensModel);
-            out.focal = exif_f64(&exif, exif::Tag::FocalLength);
-            out.aperture = exif_f64(&exif, exif::Tag::FNumber);
-            out.shutter = exif_f64(&exif, exif::Tag::ExposureTime);
-            out.iso = exif_f64(&exif, exif::Tag::PhotographicSensitivity);
-            out.max_aperture_apex = exif_f64(&exif, exif::Tag::MaxApertureValue);
-            if let Some(f) = exif.get_field(exif::Tag::LensSpecification, exif::In::PRIMARY) {
-                if let exif::Value::Rational(rats) = &f.value {
-                    out.lens_spec = rats
-                        .iter()
-                        .filter(|r| r.denom != 0)
-                        .map(|r| r.num as f64 / r.denom as f64)
-                        .collect();
-                }
+    if let Some(exif) = read_exif_container(path) {
+        out.camera = exif_str(&exif, exif::Tag::Model);
+        out.make = exif_str(&exif, exif::Tag::Make);
+        out.lens_model = exif_str(&exif, exif::Tag::LensModel);
+        out.focal = exif_f64(&exif, exif::Tag::FocalLength);
+        out.aperture = exif_f64(&exif, exif::Tag::FNumber);
+        out.shutter = exif_f64(&exif, exif::Tag::ExposureTime);
+        out.iso = exif_f64(&exif, exif::Tag::PhotographicSensitivity);
+        out.max_aperture_apex = exif_f64(&exif, exif::Tag::MaxApertureValue);
+        if let Some(f) = exif.get_field(exif::Tag::LensSpecification, exif::In::PRIMARY) {
+            if let exif::Value::Rational(rats) = &f.value {
+                out.lens_spec = rats
+                    .iter()
+                    .filter(|r| r.denom != 0)
+                    .map(|r| r.num as f64 / r.denom as f64)
+                    .collect();
             }
         }
     }
@@ -768,34 +884,49 @@ pub fn profile_cutoffs(m: &ExifMeta, low: f64, high: f64) -> (f64, f64) {
     (low, (low + 0.01).max(high * factor))
 }
 
-/// Port of `pro_features.thumbnail(path, size)` — uses embedded JPEG preview for instant loading.
+/// Fast thumbnail generator using embedded JPEG preview + SIMD `fast_image_resize`.
 pub fn thumbnail(path: &Path, max_w: u32, max_h: u32) -> Result<RgbImage, ImageError> {
     let display = read_preview_rgb(path)?;
-    let thumb = DynamicImage::ImageRgb8(display).thumbnail(max_w, max_h);
-    Ok(thumb.to_rgb8())
+    let (w, h) = (display.width(), display.height());
+    if w == 0 || h == 0 || (w <= max_w && h <= max_h) {
+        return Ok(display);
+    }
+    let sx = max_w.max(1) as f64 / w as f64;
+    let sy = max_h.max(1) as f64 / h as f64;
+    let scale = sx.min(sy);
+    let nw = (w as f64 * scale).round().max(1.0) as u32;
+    let nh = (h as f64 * scale).round().max(1.0) as u32;
+    Ok(resize_rgb_simd(&display, nw, nh, false))
 }
 
-/// Port of `hash_image(rgb)`: 9x8 horizontal gradient perceptual hash -> 64-bit integer.
+/// Perceptual 64-bit gradient dHash powered by `image_hasher` (pre-downscaled with SIMD).
 pub fn hash_image(rgb: &RgbImage) -> u64 {
-    let small = image::imageops::resize(rgb, 9, 8, FilterType::Triangle);
-    let mut gray = [0_u8; 72];
-    for y in 0..8 {
-        for x in 0..9 {
-            let p = small.get_pixel(x, y);
-            let luma = (0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32)
-                .round()
-                .clamp(0.0, 255.0) as u8;
-            gray[y as usize * 9 + x as usize] = luma;
-        }
-    }
-    let mut bits = 0_u64;
-    for y in 0..8 {
-        for x in 0..8 {
-            bits <<= 1;
-            if gray[y * 9 + x + 1] > gray[y * 9 + x] {
-                bits |= 1;
-            }
-        }
-    }
-    bits
+    let small = resize_rgb_simd(rgb, 64, 64, false);
+    let hasher = HasherConfig::with_bytes_type::<[u8; 8]>()
+        .hash_alg(HashAlg::Gradient)
+        .hash_size(8, 8)
+        .to_hasher();
+    let hash = hasher.hash_image(&small);
+    let mut buf = [0u8; 8];
+    let bytes = hash.as_bytes();
+    let len = bytes.len().min(8);
+    buf[..len].copy_from_slice(&bytes[..len]);
+    u64::from_le_bytes(buf)
+}
+
+/// Perceptual 64-bit DCT pHash powered by `image_hasher` for robust burst matching across
+/// slightly varying framing or timing intervals.
+pub fn phash_image(rgb: &RgbImage) -> u64 {
+    let small = resize_rgb_simd(rgb, 64, 64, false);
+    let hasher = HasherConfig::with_bytes_type::<[u8; 8]>()
+        .hash_alg(HashAlg::Mean)
+        .preproc_dct()
+        .hash_size(8, 8)
+        .to_hasher();
+    let hash = hasher.hash_image(&small);
+    let mut buf = [0u8; 8];
+    let bytes = hash.as_bytes();
+    let len = bytes.len().min(8);
+    buf[..len].copy_from_slice(&bytes[..len]);
+    u64::from_le_bytes(buf)
 }

@@ -8,9 +8,13 @@ use crate::detector::reclassify;
 use crate::export::{write_results, ExportCopyMode};
 use crate::image_io::{read_native, read_preview_rgb, resized_rgb, thumbnail};
 use crate::learning::{auto_calibrate, photo_key, Learning};
-use crate::metrics::pixel::{focus_overlay, region_measure};
+use crate::metrics::pixel::{
+    apply_clipping_overlay, apply_focus_peaking, compute_rgb_histogram, focus_overlay,
+    region_measure, RgbHistogram,
+};
 use crate::pipeline::{
-    file_key, group_bursts, run_scan, save_cache, ScanCache, ScanConfig, ScanEvent,
+    clear_cache, compute_settings_hash, file_key, group_bursts, restore_session_from_cache,
+    run_scan, save_cache, ScanCache, ScanConfig, ScanEvent,
 };
 use crate::types::{AiMode, Box2D, EvalMode, PhotoResult, Status, DEFAULT_HIGH, DEFAULT_LOW};
 use crate::vision::{list_installed_models, MODEL as DEFAULT_VLM_MODEL};
@@ -92,16 +96,28 @@ struct FaceCropInfo {
     texture: TextureHandle,
     best_eye: Option<f64>,
     blink_closed: bool,
+    is_group_blink: bool,
     sharp_ok: bool,
 }
 
 struct CachedPreview {
     idx: usize,
     mode: PreviewMode,
+    base_rgb: RgbImage,
+    histogram: RgbHistogram,
     texture: TextureHandle,
+    overlay_key: (bool, bool),
+    overlay_tex: Option<TextureHandle>,
     orig_w: u32,
     orig_h: u32,
     face_crops: Vec<FaceCropInfo>,
+}
+
+struct CompareSlotTex {
+    idx: usize,
+    texture: TextureHandle,
+    orig_w: u32,
+    orig_h: u32,
 }
 
 struct RawFaceCrop {
@@ -109,6 +125,7 @@ struct RawFaceCrop {
     image: ColorImage,
     best_eye: Option<f64>,
     blink_closed: bool,
+    is_group_blink: bool,
     sharp_ok: bool,
 }
 
@@ -137,6 +154,8 @@ enum BgMessage {
         gen_id: u64,
         idx: usize,
         mode: PreviewMode,
+        base_rgb: RgbImage,
+        histogram: Box<RgbHistogram>,
         image: ColorImage,
         orig_w: u32,
         orig_h: u32,
@@ -154,7 +173,8 @@ enum BgMessage {
     CompareReady {
         slot: usize,
         idx: usize,
-        crop_face: bool,
+        orig_w: u32,
+        orig_h: u32,
         image: ColorImage,
     },
     RoiMeasured {
@@ -196,6 +216,11 @@ pub struct PortraitFocusApp {
     filter: FilterKind,
     preview_mode: PreviewMode,
     face_zoom_1to1: bool,
+    loupe_zoom: f32,
+    loupe_pan: Vec2,
+    show_focus_peaking: bool,
+    show_histogram: bool,
+    show_clipping: bool,
 
     // Undo / Redo for manual decisions
     undo_stack: Vec<(usize, Option<Status>)>,
@@ -215,9 +240,11 @@ pub struct PortraitFocusApp {
     gallery_page: usize,
     compare_left: usize,
     compare_right: usize,
-    compare_crop_face: bool,
-    compare_tex: [Option<(usize, bool, TextureHandle)>; 2],
-    compare_pending: [Option<(usize, bool)>; 2],
+    compare_sync_eyes: bool,
+    compare_zoom: f32,
+    compare_pan: Vec2,
+    compare_tex: [Option<CompareSlotTex>; 2],
+    compare_pending: [Option<usize>; 2],
 
     busy: bool,
     progress_done: usize,
@@ -232,6 +259,7 @@ pub struct PortraitFocusApp {
     aux_tx: mpsc::Sender<BgMessage>,
     aux_rx: Receiver<BgMessage>,
     show_advanced: bool,
+    show_about: bool,
 }
 
 impl Default for PortraitFocusApp {
@@ -270,12 +298,17 @@ impl Default for PortraitFocusApp {
             filter: FilterKind::All,
             preview_mode: PreviewMode::FullPhoto,
             face_zoom_1to1: false,
+            loupe_zoom: 1.0,
+            loupe_pan: Vec2::ZERO,
+            show_focus_peaking: false,
+            show_histogram: false,
+            show_clipping: false,
 
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
 
             preview_gen: Arc::new(AtomicU64::new(0)),
-            preview_lru: VecDeque::with_capacity(20),
+            preview_lru: VecDeque::with_capacity(16),
             active_preview_idx: None,
             preview_loading: None,
             preview_err: None,
@@ -286,7 +319,9 @@ impl Default for PortraitFocusApp {
             gallery_page: 0,
             compare_left: 0,
             compare_right: 1,
-            compare_crop_face: true,
+            compare_sync_eyes: true,
+            compare_zoom: 1.0,
+            compare_pan: Vec2::ZERO,
             compare_tex: [None, None],
             compare_pending: [None, None],
 
@@ -304,6 +339,7 @@ impl Default for PortraitFocusApp {
             aux_tx,
             aux_rx,
             show_advanced: false,
+            show_about: false,
         };
         app.refresh_ollama_models();
         app
@@ -316,11 +352,11 @@ impl PortraitFocusApp {
             viewport: egui::ViewportBuilder::default()
                 .with_inner_size([1520.0, 920.0])
                 .with_min_inner_size([960.0, 640.0])
-                .with_title("Portrait Focus v10.1 | Pro Culling Suite"),
+                .with_title("Portrait Focus v11.0 | Pro Culling Suite"),
             ..Default::default()
         };
         eframe::run_native(
-            "Portrait Focus v10.0",
+            "Portrait Focus v11.0",
             options,
             Box::new(|_cc| Ok(Box::new(Self::default()))),
         )
@@ -346,6 +382,67 @@ impl PortraitFocusApp {
         });
     }
 
+    fn current_settings_hash(&self) -> u64 {
+        compute_settings_hash(self.ai_mode, self.turbo_preview, &self.vlm_model, false)
+    }
+
+    fn try_restore_session(&mut self) {
+        if self.busy || !self.reuse_cache {
+            return;
+        }
+        let path_str = self.folder.trim().trim_matches('"');
+        let root = PathBuf::from(path_str);
+        if path_str.is_empty() || !root.is_dir() {
+            return;
+        }
+        let sh = self.current_settings_hash();
+        if let Some((restored, cache, total)) = restore_session_from_cache(
+            &root,
+            self.recursive,
+            sh,
+            self.low,
+            self.high,
+            self.adaptive,
+            self.blink_review,
+            self.blink_reject,
+        ) {
+            let count = restored.len();
+            self.root = Some(root);
+            self.results = restored;
+            self.cache = Some(cache);
+            self.selected_idx = Some(0);
+            self.loupe_zoom = 1.0;
+            self.loupe_pan = Vec2::ZERO;
+            self.preview_lru.clear();
+            self.preview_loading = None;
+            self.gallery_thumbs.clear();
+            self.gallery_requested.clear();
+            self.gallery_page = 0;
+            self.compare_tex = [None, None];
+            self.compare_pending = [None, None];
+            self.undo_stack.clear();
+            self.redo_stack.clear();
+            self.status_msg = format!(
+                "Restored {count}/{total} photos instantly from v11 session cache (manual decisions preserved)."
+            );
+        }
+    }
+
+    fn clear_cache_and_rescan(&mut self) {
+        if self.busy {
+            return;
+        }
+        let path_str = self.folder.trim().trim_matches('"');
+        let root = PathBuf::from(path_str);
+        if path_str.is_empty() || !root.is_dir() {
+            self.status_msg = "Choose a valid photo folder first.".to_string();
+            return;
+        }
+        let _ = clear_cache(&root);
+        self.cache = None;
+        self.start_scan();
+    }
+
     fn matches_filter(&self, r: &PhotoResult) -> bool {
         match self.filter {
             FilterKind::All => true,
@@ -367,7 +464,10 @@ impl PortraitFocusApp {
             FilterKind::ClosedEyes => r
                 .flags
                 .iter()
-                .any(|f| f.to_ascii_lowercase().contains("both eyes closed")),
+                .any(|f| {
+                    let lo = f.to_ascii_lowercase();
+                    lo.contains("both eyes closed") || lo.contains("group_blink")
+                }),
             FilterKind::Personal => r.learned.is_some(),
         }
     }
@@ -390,6 +490,8 @@ impl PortraitFocusApp {
         self.root = Some(root.clone());
         self.results.clear();
         self.selected_idx = None;
+        self.loupe_zoom = 1.0;
+        self.loupe_pan = Vec2::ZERO;
         self.preview_lru.clear();
         self.preview_loading = None;
         self.gallery_thumbs.clear();
@@ -403,7 +505,7 @@ impl PortraitFocusApp {
         self.busy = true;
         self.progress_done = 0;
         self.progress_total = 0;
-        self.status_msg = "Starting v10 streaming scan…".to_string();
+        self.status_msg = "Starting v11 streaming scan…".to_string();
         self.cancel_flag.store(false, Ordering::Relaxed);
 
         let cfg = ScanConfig {
@@ -508,7 +610,7 @@ impl PortraitFocusApp {
             if gen_ref.load(Ordering::SeqCst) != gen_id {
                 return;
             }
-            let res: Result<(RgbImage, u32, u32, Vec<RawFaceCrop>), String> = (|| {
+            let res: Result<(RgbImage, RgbHistogram, u32, u32, Vec<RawFaceCrop>), String> = (|| {
                 let (rgb_full, ow, oh) = match mode {
                     PreviewMode::FullPhoto => {
                         let im = read_preview_rgb(&path).map_err(|e| e.to_string())?;
@@ -554,7 +656,8 @@ impl PortraitFocusApp {
                         let blink_closed = face_eyes.len() == 2
                             && face_eyes
                                 .iter()
-                                .all(|e| e.blink.is_some_and(|bl| bl >= 0.85));
+                                .all(|e| e.blink.is_some_and(|bl| bl >= 0.85) && e.width >= 22.0);
+                        let is_group_blink = r.faces >= 2 && blink_closed;
                         let sharp_ok = best_eye.is_some_and(|sc| sc >= low);
                         face_crops.push(RawFaceCrop {
                             label: format!("Face {}", fi + 1),
@@ -564,6 +667,7 @@ impl PortraitFocusApp {
                             ),
                             best_eye,
                             blink_closed,
+                            is_group_blink,
                             sharp_ok,
                         });
                     }
@@ -574,20 +678,23 @@ impl PortraitFocusApp {
                 } else {
                     rgb_full
                 };
-                Ok((disp, ow, oh, face_crops))
+                let hist = compute_rgb_histogram(&disp);
+                Ok((disp, hist, ow, oh, face_crops))
             })();
 
             if gen_ref.load(Ordering::SeqCst) != gen_id {
                 return;
             }
             match res {
-                Ok((rgb, ow, oh, face_crops)) => {
-                    let size = [rgb.width() as usize, rgb.height() as usize];
-                    let ci = ColorImage::from_rgb(size, rgb.as_raw());
+                Ok((disp, hist, ow, oh, face_crops)) => {
+                    let size = [disp.width() as usize, disp.height() as usize];
+                    let ci = ColorImage::from_rgb(size, disp.as_raw());
                     let _ = tx.send(BgMessage::PreviewReady {
                         gen_id,
                         idx,
                         mode,
+                        base_rgb: disp,
+                        histogram: Box::new(hist),
                         image: ci,
                         orig_w: ow,
                         orig_h: oh,
@@ -621,6 +728,7 @@ impl PortraitFocusApp {
             self.undo_stack.push((idx, prev));
             self.redo_stack.clear();
         }
+        let sh = self.current_settings_hash();
         {
             let r = &mut self.results[idx];
             r.manual = decision;
@@ -628,7 +736,7 @@ impl PortraitFocusApp {
                 let _ = self.learning.record(&pk, r);
             }
             if let Some(cache) = self.cache.as_mut() {
-                if let Ok(key) = file_key(&root.join(&r.file), false) {
+                if let Ok(key) = file_key(&root.join(&r.file), false, sh) {
                     cache.items.insert(
                         r.file.clone(),
                         crate::pipeline::CacheEntry {
@@ -816,6 +924,22 @@ impl PortraitFocusApp {
         if self.gallery_thumbs.contains_key(&idx) || self.gallery_requested.contains_key(&idx) {
             return;
         }
+        // Bounded thumbnail cache to keep GPU memory tight on huge folders
+        if self.gallery_thumbs.len() > 60 {
+            let keep_min = self.gallery_page * 20;
+            let keep_max = keep_min + 20;
+            let stale: Vec<usize> = self
+                .gallery_thumbs
+                .keys()
+                .copied()
+                .filter(|&k| k < keep_min || k >= keep_max)
+                .take(25)
+                .collect();
+            for k in stale {
+                self.gallery_thumbs.remove(&k);
+                self.gallery_requested.remove(&k);
+            }
+        }
         let Some(root) = self.root.clone() else {
             return;
         };
@@ -834,13 +958,12 @@ impl PortraitFocusApp {
     }
 
     fn request_compare_slot(&mut self, slot: usize, idx: usize) {
-        let crop_face = self.compare_crop_face;
-        if let Some((ci, cc, _)) = &self.compare_tex[slot] {
-            if *ci == idx && *cc == crop_face {
+        if let Some(cur) = &self.compare_tex[slot] {
+            if cur.idx == idx {
                 return;
             }
         }
-        if self.compare_pending[slot] == Some((idx, crop_face)) {
+        if self.compare_pending[slot] == Some(idx) {
             return;
         }
         let Some(root) = self.root.clone() else {
@@ -849,40 +972,20 @@ impl PortraitFocusApp {
         let Some(r) = self.results.get(idx).cloned() else {
             return;
         };
-        self.compare_pending[slot] = Some((idx, crop_face));
+        self.compare_pending[slot] = Some(idx);
         let path = root.join(&r.file);
         let tx = self.aux_tx.clone();
         std::thread::spawn(move || {
             if let Ok(rgb) = read_preview_rgb(&path) {
-                let (w, h) = (rgb.width(), rgb.height());
-                let out = if crop_face {
-                    let target_box = r
-                        .eyes
-                        .iter()
-                        .filter(|e| e.score.is_some())
-                        .max_by(|a, b| a.score.unwrap_or(0.0).total_cmp(&b.score.unwrap_or(0.0)))
-                        .map(|e| e.bbox)
-                        .or_else(|| r.boxes.first().copied());
-                    if let Some(b) = target_box {
-                        let cx = (b.left() + b.right()) / 2;
-                        let cy = (b.top() + b.bottom()) / 2;
-                        let half = 240;
-                        let x0 = (cx - half).clamp(0, w as i32 - 1) as u32;
-                        let y0 = (cy - half).clamp(0, h as i32 - 1) as u32;
-                        let x1 = (cx + half).clamp(x0 as i32 + 1, w as i32) as u32;
-                        let y1 = (cy + half).clamp(y0 as i32 + 1, h as i32) as u32;
-                        image::imageops::crop_imm(&rgb, x0, y0, x1 - x0, y1 - y0).to_image()
-                    } else {
-                        resized_rgb(&rgb, 600)
-                    }
-                } else {
-                    resized_rgb(&rgb, 600)
-                };
-                let ci = ColorImage::from_rgb([out.width() as usize, out.height() as usize], out.as_raw());
+                let (ow, oh) = (rgb.width(), rgb.height());
+                let disp = resized_rgb(&rgb, 1600);
+                let ci =
+                    ColorImage::from_rgb([disp.width() as usize, disp.height() as usize], disp.as_raw());
                 let _ = tx.send(BgMessage::CompareReady {
                     slot,
                     idx,
-                    crop_face,
+                    orig_w: ow.max(1),
+                    orig_h: oh.max(1),
                     image: ci,
                 });
             }
@@ -960,6 +1063,8 @@ impl PortraitFocusApp {
                 gen_id,
                 idx,
                 mode,
+                base_rgb,
+                histogram,
                 image,
                 orig_w,
                 orig_h,
@@ -988,17 +1093,22 @@ impl PortraitFocusApp {
                             ),
                             best_eye: rc.best_eye,
                             blink_closed: rc.blink_closed,
+                            is_group_blink: rc.is_group_blink,
                             sharp_ok: rc.sharp_ok,
                         })
                         .collect();
                     self.preview_lru.retain(|p| !(p.idx == idx && p.mode == mode));
-                    if self.preview_lru.len() >= 20 {
+                    if self.preview_lru.len() >= 16 {
                         self.preview_lru.pop_front();
                     }
                     self.preview_lru.push_back(CachedPreview {
                         idx,
                         mode,
+                        base_rgb,
+                        histogram: *histogram,
                         texture: tex,
+                        overlay_key: (false, false),
+                        overlay_tex: None,
                         orig_w: orig_w.max(1),
                         orig_h: orig_h.max(1),
                         face_crops: crops,
@@ -1030,25 +1140,32 @@ impl PortraitFocusApp {
             BgMessage::CompareReady {
                 slot,
                 idx,
-                crop_face,
+                orig_w,
+                orig_h,
                 image,
             } => {
                 self.compare_pending[slot] = None;
                 let tex = ctx.load_texture(
-                    format!("cmp_{slot}_{idx}_{crop_face}"),
+                    format!("cmp_{slot}_{idx}"),
                     image,
                     egui::TextureOptions::LINEAR,
                 );
-                self.compare_tex[slot] = Some((idx, crop_face, tex));
+                self.compare_tex[slot] = Some(CompareSlotTex {
+                    idx,
+                    texture: tex,
+                    orig_w,
+                    orig_h,
+                });
             }
             BgMessage::RoiMeasured { idx, measurement } => {
+                let sh = self.current_settings_hash();
                 if let Some(r) = self.results.get_mut(idx) {
                     r.regions = vec![measurement];
                     r.manual_region = true;
                     r.mode = EvalMode::ManualRegion;
                     reclassify(r, self.low, self.high);
                     if let (Some(root), Some(cache)) = (self.root.as_ref(), self.cache.as_mut()) {
-                        if let Ok(key) = file_key(&root.join(&r.file), false) {
+                        if let Ok(key) = file_key(&root.join(&r.file), false, sh) {
                             cache.items.insert(
                                 r.file.clone(),
                                 crate::pipeline::CacheEntry {
@@ -1152,9 +1269,21 @@ impl eframe::App for PortraitFocusApp {
                 } else if i.key_pressed(egui::Key::Num0) {
                     action = Some(Box::new(|s| s.apply_manual(None)));
                 } else if i.key_pressed(egui::Key::Space) {
-                    action = Some(Box::new(|s| s.face_zoom_1to1 = !s.face_zoom_1to1));
+                    action = Some(Box::new(|s| {
+                        s.face_zoom_1to1 = !s.face_zoom_1to1;
+                        s.loupe_zoom = 1.0;
+                        s.loupe_pan = Vec2::ZERO;
+                    }));
+                } else if i.key_pressed(egui::Key::P) {
+                    action = Some(Box::new(|s| s.show_focus_peaking = !s.show_focus_peaking));
+                } else if i.key_pressed(egui::Key::H) {
+                    action = Some(Box::new(|s| s.show_histogram = !s.show_histogram));
                 } else if i.key_pressed(egui::Key::B) {
-                    action = Some(Box::new(|s| s.jump_next_burst()));
+                    action = Some(Box::new(|s| {
+                        s.jump_next_burst();
+                        s.loupe_zoom = 1.0;
+                        s.loupe_pan = Vec2::ZERO;
+                    }));
                 } else if i.key_pressed(egui::Key::G) {
                     action = Some(Box::new(|s| s.view_tab = ViewTab::Gallery));
                 } else if i.key_pressed(egui::Key::C) {
@@ -1182,6 +1311,8 @@ impl eframe::App for PortraitFocusApp {
                                 None => 0,
                             };
                             s.selected_idx = Some(visible[next]);
+                            s.loupe_zoom = 1.0;
+                            s.loupe_pan = Vec2::ZERO;
                         }
                     }));
                 } else if i.key_pressed(egui::Key::ArrowUp)
@@ -1205,6 +1336,8 @@ impl eframe::App for PortraitFocusApp {
                                 None => 0,
                             };
                             s.selected_idx = Some(visible[prev]);
+                            s.loupe_zoom = 1.0;
+                            s.loupe_pan = Vec2::ZERO;
                         }
                     }));
                 }
@@ -1216,7 +1349,7 @@ impl eframe::App for PortraitFocusApp {
 
         if self.show_advanced {
             let mut do_calibrate = false;
-            egui::Window::new("Advanced settings (v10)")
+            egui::Window::new("Advanced settings (v11.0)")
                 .collapsible(false)
                 .resizable(false)
                 .open(&mut self.show_advanced)
@@ -1282,15 +1415,46 @@ impl eframe::App for PortraitFocusApp {
             }
         }
 
+        if self.show_about {
+            egui::Window::new("About & Credits — Portrait Focus v11.0")
+                .collapsible(false)
+                .resizable(false)
+                .open(&mut self.show_about)
+                .show(ctx, |ui| {
+                    ui.heading("Portrait Focus v11.0 Pro");
+                    ui.label("License: MIT License (Permissive Open Source)");
+                    ui.separator();
+                    ui.strong("AI Models");
+                    ui.label("• OpenCV Zoo YuNet face detector (Apache-2.0)");
+                    ui.label("• PFLD-106 106-point facial landmark refiner (MIT)");
+                    ui.label("• Optional local Ollama VLM integration (HTTP 127.0.0.1:11434)");
+                    ui.separator();
+                    ui.strong("Core Permissive Rust Crates");
+                    ui.label("• egui / eframe 0.29 (MIT / Apache-2.0)");
+                    ui.label("• tract-onnx 0.23 (MIT / Apache-2.0), zune-jpeg 0.5 (MIT / Apache-2.0 / Zlib)");
+                    ui.label("• fast_image_resize 5.5 (MIT / Apache-2.0), image_hasher 3.1 (MIT / Apache-2.0)");
+                    ui.label("• kamadak-exif 0.5 (BSD-2-Clause), image 0.25, rayon, serde, clap, csv");
+                    ui.label("• RAW demosaic fallback: rawloader 0.37 (LGPL-2.1), imagepipe 0.5 (LGPL-3.0-only)");
+                    ui.separator();
+                    ui.strong("Conceptual Inspirations (Clean-Room Implementation)");
+                    ui.label("• Oculante (MIT) — Smooth egui zoom/pan viewport & histogram concepts");
+                    ui.label("• Czkawka (MIT) — Perceptual hashing similarity workflows");
+                    ui.label("• Darktable & RawTherapee (GPL) — Focus peaking & clipping UX concepts only (zero GPL code copied)");
+                });
+        }
+
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.heading("Portrait Focus / v10.1 Pro");
+                ui.heading("Portrait Focus / v11.0 Pro");
                 ui.separator();
                 ui.selectable_value(&mut self.view_tab, ViewTab::Loupe, "Loupe [L]");
                 ui.selectable_value(&mut self.view_tab, ViewTab::Gallery, "Gallery [G]");
                 ui.selectable_value(&mut self.view_tab, ViewTab::Compare, "Compare [C]");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("About").clicked() {
+                        self.show_about = !self.show_about;
+                    }
                     ui.checkbox(&mut self.dark, "Dark");
                     let badge = match self.ollama_online {
                         Some(true) => ("Ollama: Online", Color32::from_rgb(90, 210, 140)),
@@ -1310,6 +1474,7 @@ impl eframe::App for PortraitFocusApp {
                 if ui.button("Browse").clicked() {
                     if let Some(p) = rfd::FileDialog::new().pick_folder() {
                         self.folder = p.display().to_string();
+                        self.try_restore_session();
                     }
                 }
             });
@@ -1320,6 +1485,13 @@ impl eframe::App for PortraitFocusApp {
                     .clicked()
                 {
                     self.start_scan();
+                }
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new("Clear Cache & Rescan"))
+                    .on_hover_text("Delete persistent v11 session cache for this folder and run a clean full scan")
+                    .clicked()
+                {
+                    self.clear_cache_and_rescan();
                 }
                 if ui
                     .add_enabled(self.busy, egui::Button::new("Stop"))
@@ -1475,7 +1647,7 @@ impl eframe::App for PortraitFocusApp {
                     }
                 });
             });
-            ui.label("Keys: 1 Reject • 2 Review • 3 Keep • 0 Auto • Space 1:1 Face Zoom • B Next Burst • G Gallery • C Compare • L Loupe • Ctrl+Z Undo • Drag box on Full photo for manual subject");
+            ui.label("Keys: 1 Reject • 2 Review • 3 Keep • 0 Auto • Space 1:1 Face Zoom • P Peaking • H Histogram • B Next Burst • G Gallery • C Compare • L Loupe • Ctrl+Z Undo");
             ui.add_space(4.0);
         });
 
@@ -1527,6 +1699,8 @@ impl eframe::App for PortraitFocusApp {
                             }
                             if let Some(i) = clicked_idx {
                                 self.selected_idx = Some(i);
+                                self.loupe_zoom = 1.0;
+                                self.loupe_pan = Vec2::ZERO;
                             }
                         });
                 });
@@ -1556,8 +1730,56 @@ impl PortraitFocusApp {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.preview_mode, PreviewMode::FullPhoto, "Full photo");
             ui.selectable_value(&mut self.preview_mode, PreviewMode::DetailMap, "Detail map");
-            ui.checkbox(&mut self.face_zoom_1to1, "1:1 Face Zoom [Space]");
+            if ui
+                .checkbox(&mut self.face_zoom_1to1, "1:1 Face Zoom [Space]")
+                .changed()
+            {
+                self.loupe_zoom = 1.0;
+                self.loupe_pan = Vec2::ZERO;
+            }
+            ui.separator();
+            ui.toggle_value(&mut self.show_focus_peaking, "Peaking [P]")
+                .on_hover_text("Highlight sharp focal-plane edges cleanly");
+            ui.toggle_value(&mut self.show_histogram, "Histogram [H]")
+                .on_hover_text("Show RGB histogram & highlight/shadow clipping stats");
+            ui.toggle_value(&mut self.show_clipping, "Clipping")
+                .on_hover_text("Show blown highlights (red) and crushed shadows (blue)");
+            if self.loupe_zoom > 1.01 && ui.button(format!("Reset Zoom ({:.1}x)", self.loupe_zoom)).clicked() {
+                self.loupe_zoom = 1.0;
+                self.loupe_pan = Vec2::ZERO;
+            }
         });
+
+        let want_peaking = self.show_focus_peaking && self.preview_mode == PreviewMode::FullPhoto;
+        let want_clipping = self.show_clipping && self.preview_mode == PreviewMode::FullPhoto;
+        let overlay_key = (want_peaking, want_clipping);
+        let ctx_clone = ui.ctx().clone();
+        if let Some(entry) = self
+            .preview_lru
+            .iter_mut()
+            .find(|p| p.idx == idx && p.mode == self.preview_mode)
+        {
+            if overlay_key != (false, false) && entry.overlay_key != overlay_key {
+                let mut img = entry.base_rgb.clone();
+                if want_peaking {
+                    img = apply_focus_peaking(&img);
+                }
+                if want_clipping {
+                    img = apply_clipping_overlay(&img);
+                }
+                let ci = ColorImage::from_rgb(
+                    [img.width() as usize, img.height() as usize],
+                    img.as_raw(),
+                );
+                let tex = ctx_clone.load_texture(
+                    format!("ov_{idx}_{}_{}", want_peaking, want_clipping),
+                    ci,
+                    egui::TextureOptions::LINEAR,
+                );
+                entry.overlay_tex = Some(tex);
+                entry.overlay_key = overlay_key;
+            }
+        }
 
         let cached_opt = self
             .preview_lru
@@ -1570,40 +1792,75 @@ impl PortraitFocusApp {
             ui.label(format!("Preview unavailable: {err}"));
         } else if let Some(cached) = cached_opt {
             let has_faces = !cached.face_crops.is_empty();
-            let strip_w = if has_faces { 168.0 } else { 0.0 };
-            let avail_w = (ui.available_width() - strip_w - 12.0).max(200.0);
+            let side_panel_w = if has_faces || self.show_histogram { 176.0 } else { 0.0 };
+            let avail_w = (ui.available_width() - side_panel_w - 12.0).max(200.0);
             let avail_h = (ui.available_height() - 105.0).max(200.0);
 
             ui.horizontal_top(|ui| {
-                // Main image area (with optional 1:1 Face Zoom or Full Photo + ROI drag)
+                // Main image area (smooth Oculante-style zoom/pan, overlays, or ROI drag)
                 ui.vertical(|ui| {
                     let tsize = cached.texture.size_vec2();
+                    let active_tex_id = if overlay_key != (false, false) {
+                        cached
+                            .overlay_tex
+                            .as_ref()
+                            .map(|t| t.id())
+                            .unwrap_or_else(|| cached.texture.id())
+                    } else {
+                        cached.texture.id()
+                    };
                     let (disp, uv) = if self.face_zoom_1to1 && !r.boxes.is_empty() {
                         let b = r.boxes[0];
                         let ow = cached.orig_w as f32;
                         let oh = cached.orig_h as f32;
                         let cx = ((b.left() + b.right()) as f32 * 0.5) / ow;
                         let cy = ((b.top() + b.bottom()) as f32 * 0.5) / oh;
-                        let half_u = ((b.width() as f32 * 0.9) / ow).clamp(0.08, 0.45);
-                        let half_v = ((b.height() as f32 * 0.9) / oh).clamp(0.08, 0.45);
-                        let uv_rect = Rect::from_min_max(
-                            Pos2::new((cx - half_u).clamp(0.0, 0.9), (cy - half_v).clamp(0.0, 0.9)),
-                            Pos2::new((cx + half_u).clamp(0.1, 1.0), (cy + half_v).clamp(0.1, 1.0)),
-                        );
-                        let aspect = (uv_rect.width() * ow) / (uv_rect.height() * oh).max(1.0);
-                        let w = avail_w.min(avail_h * aspect);
-                        let h = w / aspect.max(0.1);
-                        (Vec2::new(w, h), uv_rect)
+                        let zoom = (1.0 / ((b.width() as f32 * 1.8) / ow).clamp(0.16, 0.90))
+                            .max(self.loupe_zoom);
+                        let (w, h) = fit_aspect_box(avail_w, avail_h, ow, oh);
+                        (
+                            Vec2::new(w, h),
+                            synced_uv_rect(cx, cy, zoom, self.loupe_pan),
+                        )
                     } else {
                         let scale = (avail_w / tsize.x).min(avail_h / tsize.y).min(1.0);
-                        (tsize * scale.max(0.1), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)))
+                        let disp = tsize * scale.max(0.1);
+                        let uv = synced_uv_rect(0.5, 0.5, self.loupe_zoom, self.loupe_pan);
+                        (disp, uv)
                     };
 
                     let (rect, resp) = ui.allocate_exact_size(disp, egui::Sense::click_and_drag());
                     ui.painter()
-                        .image(cached.texture.id(), rect, uv, Color32::WHITE);
+                        .image(active_tex_id, rect, uv, Color32::WHITE);
 
-                    if self.preview_mode == PreviewMode::FullPhoto && !self.face_zoom_1to1 {
+                    // Scroll-wheel zoom smoothly inside Loupe
+                    if resp.hovered() {
+                        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+                        if scroll.abs() > 0.1 {
+                            let factor = (1.0 + scroll * 0.0025).clamp(0.75, 1.35);
+                            self.loupe_zoom = (self.loupe_zoom * factor).clamp(1.0, 8.0);
+                            if self.loupe_zoom <= 1.01 {
+                                self.loupe_zoom = 1.0;
+                                self.loupe_pan = Vec2::ZERO;
+                            }
+                        }
+                    }
+
+                    let panning_active = self.loupe_zoom > 1.01
+                        || self.face_zoom_1to1
+                        || ui.input(|i| i.modifiers.shift || i.pointer.middle_down());
+                    if panning_active && resp.dragged() {
+                        let delta = resp.drag_delta();
+                        let eff_zoom = if self.face_zoom_1to1 {
+                            self.loupe_zoom.max(2.0)
+                        } else {
+                            self.loupe_zoom
+                        };
+                        self.loupe_pan.x = (self.loupe_pan.x - delta.x / (rect.width().max(1.0) * eff_zoom))
+                            .clamp(-0.48, 0.48);
+                        self.loupe_pan.y = (self.loupe_pan.y - delta.y / (rect.height().max(1.0) * eff_zoom))
+                            .clamp(-0.48, 0.48);
+                    } else if self.preview_mode == PreviewMode::FullPhoto && !self.face_zoom_1to1 && self.loupe_zoom <= 1.01 {
                         let sx = rect.width() / cached.orig_w as f32;
                         let sy = rect.height() / cached.orig_h as f32;
                         let paint_box = |b: Box2D, col: Color32, w: f32| {
@@ -1669,38 +1926,58 @@ impl PortraitFocusApp {
                     }
                 });
 
-                // Automatic Face Strip 1:1 panel
-                if has_faces {
+                // Side inspection column: RGB Histogram [H] + Automatic Face Strip 1:1
+                if has_faces || self.show_histogram {
                     ui.vertical(|ui| {
-                        ui.strong("Face Strip 1:1");
-                        egui::ScrollArea::vertical()
-                            .max_height(avail_h)
-                            .show(ui, |ui| {
-                                for fc in &cached.face_crops {
-                                    let border = if fc.blink_closed {
-                                        Color32::from_rgb(255, 110, 110)
-                                    } else if fc.sharp_ok {
-                                        Color32::from_rgb(90, 220, 140)
-                                    } else {
-                                        Color32::from_rgb(235, 185, 75)
-                                    };
-                                    let frame = egui::Frame::none()
-                                        .stroke(Stroke::new(2.0_f32, border))
-                                        .inner_margin(4.0);
-                                    frame.show(ui, |ui| {
-                                        let sz = fc.texture.size_vec2();
-                                        let s = (140.0 / sz.x.max(sz.y)).min(1.0);
-                                        ui.image((fc.texture.id(), sz * s));
-                                        let eye_txt = match (fc.best_eye, fc.blink_closed) {
-                                            (_, true) => "BLINK".to_string(),
-                                            (Some(sc), false) => format!("Eye {sc:.1}"),
-                                            (None, false) => "No eye".to_string(),
+                        if self.show_histogram {
+                            draw_rgb_histogram(ui, &cached.histogram, 156.0, 82.0);
+                            ui.add_space(6.0);
+                        }
+                        if has_faces {
+                            ui.strong("Face Strip 1:1");
+                            egui::ScrollArea::vertical()
+                                .max_height(if self.show_histogram { (avail_h - 115.0).max(120.0) } else { avail_h })
+                                .show(ui, |ui| {
+                                    for fc in &cached.face_crops {
+                                        let (border, stroke_w) = if fc.blink_closed {
+                                            (Color32::from_rgb(245, 65, 70), 3.0_f32)
+                                        } else if fc.sharp_ok {
+                                            (Color32::from_rgb(90, 220, 140), 2.0_f32)
+                                        } else {
+                                            (Color32::from_rgb(235, 185, 75), 2.0_f32)
                                         };
-                                        ui.label(format!("{} • {eye_txt}", fc.label));
-                                    });
-                                    ui.add_space(4.0);
-                                }
-                            });
+                                        let mut frame = egui::Frame::none()
+                                            .stroke(Stroke::new(stroke_w, border))
+                                            .inner_margin(4.0);
+                                        if fc.is_group_blink {
+                                            frame = frame.fill(Color32::from_rgba_unmultiplied(120, 24, 28, 60));
+                                        }
+                                        frame.show(ui, |ui| {
+                                            let sz = fc.texture.size_vec2();
+                                            let s = (140.0 / sz.x.max(sz.y)).min(1.0);
+                                            ui.image((fc.texture.id(), sz * s));
+                                            if fc.is_group_blink {
+                                                ui.colored_label(
+                                                    Color32::from_rgb(255, 120, 120),
+                                                    format!("! GROUP BLINK • {}", fc.label),
+                                                );
+                                            } else if fc.blink_closed {
+                                                ui.colored_label(
+                                                    Color32::from_rgb(255, 130, 120),
+                                                    format!("! BLINK • {}", fc.label),
+                                                );
+                                            } else {
+                                                let eye_txt = match fc.best_eye {
+                                                    Some(sc) => format!("Eye {sc:.1}"),
+                                                    None => "No eye".to_string(),
+                                                };
+                                                ui.label(format!("{} • {eye_txt}", fc.label));
+                                            }
+                                        });
+                                        ui.add_space(4.0);
+                                    }
+                                });
+                        }
                     });
                 }
             });
@@ -1713,21 +1990,30 @@ impl PortraitFocusApp {
         }
 
         ui.separator();
-        let cam = r.meta.camera.as_deref().unwrap_or("Unknown camera");
-        let focal = r
-            .meta
-            .focal
-            .map(|f| format!("{f}mm"))
-            .unwrap_or_else(|| "?mm".to_string());
-        let ap = r
-            .meta
-            .aperture
-            .map(|a| format!("f/{a}"))
-            .unwrap_or_else(|| "f/?".to_string());
-        ui.label(format!(
-            "{cam} • {} ({}) • {focal} {ap} • {}",
-            r.meta.profile, r.meta.profile_source, r.decode
-        ));
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(r.meta.telemetry_strip());
+            ui.label(format!(
+                "• {} ({}) • {}",
+                r.meta.profile, r.meta.profile_source, r.decode
+            ));
+            for cause in &r.blur_causes {
+                let bg = match cause {
+                    crate::types::BlurCause::MotionBlur => Color32::from_rgb(190, 95, 30),
+                    crate::types::BlurCause::GroupBlink | crate::types::BlurCause::Blink => {
+                        Color32::from_rgb(195, 50, 55)
+                    }
+                    crate::types::BlurCause::LowContrast => Color32::from_rgb(110, 110, 130),
+                    crate::types::BlurCause::OutOfFocus => Color32::from_rgb(165, 70, 50),
+                };
+                egui::Frame::none()
+                    .fill(bg)
+                    .rounding(4.0)
+                    .inner_margin(egui::Margin::symmetric(6.0, 2.0))
+                    .show(ui, |ui| {
+                        ui.colored_label(Color32::WHITE, cause.as_str());
+                    });
+            }
+        });
         ui.label(format!(
             "{} | Final: {} | AI: {} | {} | Burst: {} {}",
             r.file,
@@ -1836,6 +2122,8 @@ impl PortraitFocusApp {
         }
         if let Some(idx) = select_and_loupe {
             self.selected_idx = Some(idx);
+            self.loupe_zoom = 1.0;
+            self.loupe_pan = Vec2::ZERO;
             self.view_tab = ViewTab::Loupe;
         }
     }
@@ -1852,7 +2140,12 @@ impl PortraitFocusApp {
         self.compare_right = self.compare_right.min(max_idx);
 
         ui.horizontal(|ui| {
-            ui.checkbox(&mut self.compare_crop_face, "Synced 1:1 Face/Eye Crop");
+            ui.checkbox(&mut self.compare_sync_eyes, "Sync to Primary Eyes")
+                .on_hover_text("Automatically align primary eyes across both images and lock zoom/pan");
+            if ui.button(format!("Reset Sync ({:.1}x)", self.compare_zoom)).clicked() {
+                self.compare_zoom = 1.0;
+                self.compare_pan = Vec2::ZERO;
+            }
             if let Some(sel) = self.selected_idx {
                 if ui.button("Compare Selected + Burst Pair").clicked() {
                     self.compare_left = sel;
@@ -1864,6 +2157,8 @@ impl PortraitFocusApp {
                         .find(|(i, r)| *i != sel && !g.is_empty() && &r.group == g)
                         .map(|(i, _)| i)
                         .unwrap_or_else(|| (sel + 1) % self.results.len());
+                    self.compare_zoom = 1.0;
+                    self.compare_pan = Vec2::ZERO;
                 }
             }
         });
@@ -1873,7 +2168,7 @@ impl PortraitFocusApp {
         self.request_compare_slot(1, self.compare_right);
 
         let avail_w = ((ui.available_width() - 24.0) * 0.5).max(200.0);
-        let avail_h = (ui.available_height() - 90.0).max(200.0);
+        let avail_h = (ui.available_height() - 110.0).max(200.0);
 
         ui.columns(2, |cols| {
             for slot in 0..2 {
@@ -1904,16 +2199,58 @@ impl PortraitFocusApp {
                         ),
                     );
                 });
-                if let Some((ti, tc, tex)) = &self.compare_tex[slot] {
-                    if *ti == cur_idx && *tc == self.compare_crop_face {
-                        let sz = tex.size_vec2();
-                        let s = (avail_w / sz.x).min(avail_h / sz.y).min(1.0);
-                        cols[slot].image((tex.id(), sz * s));
+                if let Some(stex) = &self.compare_tex[slot] {
+                    if stex.idx == cur_idx {
+                        let ow = stex.orig_w as f32;
+                        let oh = stex.orig_h as f32;
+                        let (disp_w, disp_h) = fit_aspect_box(avail_w, avail_h, ow, oh);
+                        let (cu, cv, eff_zoom) = if self.compare_sync_eyes {
+                            let target_box = r_cur
+                                .eyes
+                                .iter()
+                                .filter(|e| e.score.is_some())
+                                .max_by(|a, b| a.score.unwrap_or(0.0).total_cmp(&b.score.unwrap_or(0.0)))
+                                .map(|e| e.bbox)
+                                .or_else(|| r_cur.boxes.first().copied());
+                            if let Some(b) = target_box {
+                                let u = ((b.left() + b.right()) as f32 * 0.5 / ow).clamp(0.05, 0.95);
+                                let v = ((b.top() + b.bottom()) as f32 * 0.5 / oh).clamp(0.05, 0.95);
+                                (u, v, self.compare_zoom.max(3.5))
+                            } else {
+                                (0.5, 0.5, self.compare_zoom)
+                            }
+                        } else {
+                            (0.5, 0.5, self.compare_zoom)
+                        };
+                        let uv = synced_uv_rect(cu, cv, eff_zoom, self.compare_pan);
+                        let (rect, resp) = cols[slot].allocate_exact_size(
+                            Vec2::new(disp_w, disp_h),
+                            egui::Sense::click_and_drag(),
+                        );
+                        cols[slot]
+                            .painter()
+                            .image(stex.texture.id(), rect, uv, Color32::WHITE);
+                        if resp.hovered() {
+                            let scroll = cols[slot].input(|i| i.smooth_scroll_delta.y);
+                            if scroll.abs() > 0.1 {
+                                let factor = (1.0 + scroll * 0.0025).clamp(0.75, 1.35);
+                                self.compare_zoom = (self.compare_zoom * factor).clamp(1.0, 8.0);
+                            }
+                        }
+                        if resp.dragged() {
+                            let delta = resp.drag_delta();
+                            self.compare_pan.x = (self.compare_pan.x
+                                - delta.x / (rect.width().max(1.0) * eff_zoom))
+                                .clamp(-0.48, 0.48);
+                            self.compare_pan.y = (self.compare_pan.y
+                                - delta.y / (rect.height().max(1.0) * eff_zoom))
+                                .clamp(-0.48, 0.48);
+                        }
                     } else {
-                        cols[slot].label("Loading crop…");
+                        cols[slot].label("Loading compare preview…");
                     }
                 } else {
-                    cols[slot].label("Loading crop…");
+                    cols[slot].label("Loading compare preview…");
                 }
                 cols[slot].label(format!(
                     "{} • {} • {}",
@@ -1921,7 +2258,78 @@ impl PortraitFocusApp {
                     r_cur.group,
                     r_cur.burst_role
                 ));
+                cols[slot].small(r_cur.meta.telemetry_strip());
+                if !r_cur.blur_causes.is_empty() {
+                    cols[slot].horizontal_wrapped(|ui| {
+                        for c in &r_cur.blur_causes {
+                            ui.colored_label(Color32::from_rgb(245, 130, 95), c.as_str());
+                        }
+                    });
+                }
             }
         });
     }
+}
+
+fn fit_aspect_box(max_w: f32, max_h: f32, ow: f32, oh: f32) -> (f32, f32) {
+    let aspect = (ow / oh.max(1.0)).max(0.1);
+    let mut w = max_w;
+    let mut h = w / aspect;
+    if h > max_h {
+        h = max_h;
+        w = h * aspect;
+    }
+    (w.max(64.0), h.max(64.0))
+}
+
+fn synced_uv_rect(center_u: f32, center_v: f32, zoom: f32, pan: Vec2) -> Rect {
+    let z = zoom.clamp(1.0, 12.0);
+    let half = 0.5 / z;
+    let cu = (center_u + pan.x).clamp(half, (1.0 - half).max(half));
+    let cv = (center_v + pan.y).clamp(half, (1.0 - half).max(half));
+    Rect::from_min_max(
+        Pos2::new((cu - half).clamp(0.0, 1.0), (cv - half).clamp(0.0, 1.0)),
+        Pos2::new((cu + half).clamp(0.0, 1.0), (cv + half).clamp(0.0, 1.0)),
+    )
+}
+
+fn draw_rgb_histogram(ui: &mut egui::Ui, hist: &RgbHistogram, w: f32, h: f32) {
+    ui.strong("RGB Histogram");
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 4.0, Color32::from_rgb(20, 22, 26));
+    painter.rect_stroke(rect, 4.0, Stroke::new(1.0_f32, Color32::from_gray(70)));
+
+    let max_bin = hist
+        .r
+        .iter()
+        .chain(hist.g.iter())
+        .chain(hist.b.iter())
+        .skip(2)
+        .take(252)
+        .copied()
+        .max()
+        .unwrap_or(1)
+        .max(1) as f32;
+
+    for (bins, col) in [
+        (&hist.r, Color32::from_rgba_unmultiplied(235, 80, 80, 190)),
+        (&hist.g, Color32::from_rgba_unmultiplied(80, 220, 110, 190)),
+        (&hist.b, Color32::from_rgba_unmultiplied(90, 155, 250, 190)),
+    ] {
+        let mut pts = Vec::with_capacity(64);
+        for step in 0..64 {
+            let b0 = step * 4;
+            let val = (bins[b0] + bins[b0 + 1] + bins[b0 + 2] + bins[b0 + 3]) as f32 * 0.25;
+            let norm = (val / max_bin).clamp(0.0, 1.0).sqrt();
+            let x = rect.left() + (step as f32 / 63.0) * rect.width();
+            let y = rect.bottom() - norm * (rect.height() - 4.0) - 2.0;
+            pts.push(Pos2::new(x, y));
+        }
+        painter.add(egui::Shape::line(pts, Stroke::new(1.5_f32, col)));
+    }
+    ui.small(format!(
+        "Clip Hi {:.1}% • Lo {:.1}%",
+        hist.highlight_clip_pct, hist.shadow_clip_pct
+    ));
 }

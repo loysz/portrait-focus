@@ -403,10 +403,27 @@ pub fn classify(r: &PhotoResult, low: f64, high: f64) -> (Status, String, Vec<Su
         }
 
         if evals.iter().all(|&x| x == SubjectEval::Sharp) {
-            let blink = r
-                .flags
-                .iter()
-                .any(|x| x.starts_with("Likely both eyes closed"));
+            let closed_faces = crate::metrics::pixel::closed_eye_faces(r);
+            let blink = !closed_faces.is_empty()
+                || r.flags
+                    .iter()
+                    .any(|x| x.starts_with("Likely both eyes closed") || x.starts_with("GROUP_BLINK"));
+            if slots.len() >= 2 && blink {
+                let who = if closed_faces.is_empty() {
+                    "primary subject".to_string()
+                } else {
+                    closed_faces
+                        .iter()
+                        .map(|i| format!("Face {i}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                return (
+                    Status::Review,
+                    format!("GROUP_BLINK: closed eyes detected on {who}"),
+                    states,
+                );
+            }
             if blink && slots.len() == 1 && r.blink_reject && s.face_fraction >= 0.035 {
                 return (
                     Status::Blur,

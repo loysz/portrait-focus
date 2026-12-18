@@ -1,12 +1,12 @@
 //! CSV/JSON exports, XMP sidecar generation, KEEP-only Android copy, and calibration import.
 //! Port of `write_results`, `import_labels` in `portrait_focus.py` and `write_xmp` in `pro_features.py`.
 
-use crate::image_io::{is_raw_path, read_preview_rgb};
+use crate::image_io::{is_raw_path, read_preview_rgb, resize_rgb_simd};
 use crate::pipeline::group_bursts;
 use crate::policy::v9;
-use crate::types::{PhotoResult, Status, OUT_DIR};
+use crate::types::{BlurCause, PhotoResult, Status, OUT_DIR};
 use chrono::Local;
-use image::{imageops::FilterType, codecs::jpeg::JpegEncoder, DynamicImage};
+use image::codecs::jpeg::JpegEncoder;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -39,19 +39,223 @@ pub struct ExportReport {
     pub sidecar_errors: Vec<String>,
 }
 
-/// Port of `pro_features.write_xmp(path, status)`.
-/// Creates a NEW XMP sidecar file (`create_new(true)`), never overwriting an existing file.
-pub fn write_xmp(path: &Path, status: Status) -> std::io::Result<()> {
-    let (rating, label) = match status {
+fn rating_and_label(status: Status) -> (i32, &'static str) {
+    match status {
         Status::Sharp => (5, "Green"),
         Status::Review => (0, "Yellow"),
         Status::Blur | Status::Error => (-1, "Red"),
+    }
+}
+
+/// Standard `dc:subject` keywords for Lightroom / Darktable / Nikon NX Studio filtering.
+pub fn xmp_keywords_for(r: &PhotoResult) -> Vec<&'static str> {
+    let mut kw = Vec::new();
+    match r.final_status() {
+        Status::Sharp => kw.push("PF_KEEP"),
+        Status::Review => kw.push("PF_REVIEW"),
+        Status::Blur | Status::Error => kw.push("PF_BLUR"),
+    }
+    if r.burst_role == "Winner" {
+        kw.push("PF_WINNER");
+    }
+    let has_group_blink = r.blur_causes.contains(&BlurCause::GroupBlink)
+        || r.flags.iter().any(|f| f.starts_with("GROUP_BLINK"));
+    let has_blink = r.blur_causes.contains(&BlurCause::Blink)
+        || r.flags.iter().any(|f| f.starts_with("Likely both eyes closed"));
+    if has_group_blink {
+        kw.push("PF_GROUP_BLINK");
+    } else if has_blink {
+        kw.push("PF_BLINK");
+    }
+    let has_motion = r.blur_causes.contains(&BlurCause::MotionBlur)
+        || r.flags.iter().any(|f| f.starts_with("Possible motion blur"));
+    if has_motion {
+        kw.push("PF_MOTION_BLUR");
+    }
+    kw
+}
+
+fn format_xmp_document(rating: i32, label: &str, keywords: &[&str]) -> String {
+    let mut bag_items = String::new();
+    for k in keywords {
+        bag_items.push_str(&format!("\n        <rdf:li>{k}</rdf:li>"));
+    }
+    format!(
+        "<?xml version='1.0' encoding='utf-8'?>\n\
+<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n\
+  <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n\
+    <rdf:Description rdf:about=\"\"\n\
+        xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\"\n\
+        xmlns:dc=\"http://purl.org/dc/elements/1.1/\"\n\
+        xmp:Rating=\"{rating}\"\n\
+        xmp:Label=\"{label}\">\n\
+      <dc:subject>\n\
+        <rdf:Bag>{bag_items}\n\
+        </rdf:Bag>\n\
+      </dc:subject>\n\
+    </rdf:Description>\n\
+  </rdf:RDF>\n\
+</x:xmpmeta>\n"
+    )
+}
+
+fn replace_or_insert_xml_attr(tag: &str, attr: &str, value: &str) -> String {
+    let needle_dq = format!("{attr}=\"");
+    let needle_sq = format!("{attr}='");
+    if let Some(start) = tag.find(&needle_dq) {
+        let val_start = start + needle_dq.len();
+        if let Some(rel_end) = tag[val_start..].find('"') {
+            return format!(
+                "{}{}{}",
+                &tag[..val_start],
+                value,
+                &tag[val_start + rel_end..]
+            );
+        }
+    } else if let Some(start) = tag.find(&needle_sq) {
+        let val_start = start + needle_sq.len();
+        if let Some(rel_end) = tag[val_start..].find('\'') {
+            return format!(
+                "{}{}{}",
+                &tag[..val_start],
+                value,
+                &tag[val_start + rel_end..]
+            );
+        }
+    }
+    if let Some(pos) = tag.rfind("/>") {
+        format!("{} {attr}=\"{value}\" />", tag[..pos].trim_end())
+    } else if let Some(pos) = tag.rfind('>') {
+        format!("{} {attr}=\"{value}\">{}", tag[..pos].trim_end(), &tag[pos + 1..])
+    } else {
+        tag.to_string()
+    }
+}
+
+fn merge_existing_xmp(existing: &str, rating: i32, label: &str, keywords: &[&str]) -> String {
+    let mut out = existing.to_string();
+
+    if let Some(desc_pos) = out.find("<rdf:Description") {
+        if let Some(rel_end) = out[desc_pos..].find('>') {
+            let desc_end = desc_pos + rel_end + 1;
+            let mut open_tag = out[desc_pos..desc_end].to_string();
+            let was_self_closing = open_tag.ends_with("/>");
+            if !open_tag.contains("xmlns:xmp=") {
+                open_tag =
+                    replace_or_insert_xml_attr(&open_tag, "xmlns:xmp", "http://ns.adobe.com/xap/1.0/");
+            }
+            if !open_tag.contains("xmlns:dc=") {
+                open_tag = replace_or_insert_xml_attr(
+                    &open_tag,
+                    "xmlns:dc",
+                    "http://purl.org/dc/elements/1.1/",
+                );
+            }
+            open_tag = replace_or_insert_xml_attr(&open_tag, "xmp:Rating", &rating.to_string());
+            open_tag = replace_or_insert_xml_attr(&open_tag, "xmp:Label", label);
+
+            if was_self_closing && !out.contains("<dc:subject") {
+                if let Some(sc) = open_tag.rfind("/>") {
+                    let mut expanded = format!("{}>\n      <dc:subject>\n        <rdf:Bag>", open_tag[..sc].trim_end());
+                    for k in keywords {
+                        expanded.push_str(&format!("\n          <rdf:li>{k}</rdf:li>"));
+                    }
+                    expanded.push_str("\n        </rdf:Bag>\n      </dc:subject>\n    </rdf:Description>");
+                    return format!("{}{}{}", &out[..desc_pos], expanded, &out[desc_end..]);
+                }
+            }
+            out = format!("{}{}{}", &out[..desc_pos], open_tag, &out[desc_end..]);
+        }
+    } else {
+        return format_xmp_document(rating, label, keywords);
+    }
+
+    if let (Some(sub_start), Some(sub_end_rel)) = (
+        out.find("<dc:subject>"),
+        out[out.find("<dc:subject>").unwrap_or(0)..].find("</dc:subject>"),
+    ) {
+        let sub_end = sub_start + sub_end_rel + "</dc:subject>".len();
+        let subj_block = &out[sub_start..sub_end];
+        let mut kept_items: Vec<String> = Vec::new();
+        let mut cursor = 0usize;
+        while let Some(li_rel) = subj_block[cursor..].find("<rdf:li>") {
+            let li_s = cursor + li_rel + "<rdf:li>".len();
+            if let Some(li_e_rel) = subj_block[li_s..].find("</rdf:li>") {
+                let text = subj_block[li_s..li_s + li_e_rel].trim();
+                if !text.is_empty() && !text.starts_with("PF_") {
+                    kept_items.push(text.to_string());
+                }
+                cursor = li_s + li_e_rel + "</rdf:li>".len();
+            } else {
+                break;
+            }
+        }
+        for k in keywords {
+            if !kept_items.iter().any(|x| x == k) {
+                kept_items.push((*k).to_string());
+            }
+        }
+        let mut new_subj = String::from("<dc:subject>\n        <rdf:Bag>");
+        for item in kept_items {
+            new_subj.push_str(&format!("\n          <rdf:li>{item}</rdf:li>"));
+        }
+        new_subj.push_str("\n        </rdf:Bag>\n      </dc:subject>");
+        out = format!("{}{}{}", &out[..sub_start], new_subj, &out[sub_end..]);
+    } else if let Some(close_desc) = out.rfind("</rdf:Description>") {
+        let mut new_subj = String::from("  <dc:subject>\n        <rdf:Bag>");
+        for k in keywords {
+            new_subj.push_str(&format!("\n          <rdf:li>{k}</rdf:li>"));
+        }
+        new_subj.push_str("\n        </rdf:Bag>\n      </dc:subject>\n    ");
+        out = format!("{}{}{}", &out[..close_desc], new_subj, &out[close_desc..]);
+    }
+
+    out
+}
+
+/// Port of `pro_features.write_xmp(path, status)`.
+/// Creates a NEW XMP sidecar file (`create_new(true)`), never overwriting an existing file.
+pub fn write_xmp(path: &Path, status: Status) -> std::io::Result<()> {
+    let (rating, label) = rating_and_label(status);
+    let kw = match status {
+        Status::Sharp => "PF_KEEP",
+        Status::Review => "PF_REVIEW",
+        Status::Blur | Status::Error => "PF_BLUR",
     };
-    let xml = format!(
-        "<?xml version='1.0' encoding='utf-8'?>\n<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description rdf:about=\"\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmp:Rating=\"{rating}\" xmp:Label=\"{label}\" /></rdf:RDF></x:xmpmeta>"
-    );
+    let xml = format_xmp_document(rating, label, &[kw]);
     let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
     file.write_all(xml.as_bytes())?;
+    Ok(())
+}
+
+/// Writes full Adobe/Lightroom/Darktable/NX Studio XMP (`xmp:Rating`, `xmp:Label`, `dc:subject`).
+/// If an `.xmp` sidecar already exists, creates a `.xmp.bak` backup (if missing) and safely
+/// merges our rating/label/`PF_*` keywords without clobbering existing Develop or user metadata.
+pub fn write_or_merge_xmp(path: &Path, r: &PhotoResult) -> std::io::Result<()> {
+    let (rating, label) = rating_and_label(r.final_status());
+    let keywords = xmp_keywords_for(r);
+    let xml = if path.exists() {
+        let bak = path.with_file_name(format!(
+            "{}.bak",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        ));
+        if !bak.exists() {
+            fs::copy(path, &bak)?;
+        }
+        let existing = fs::read_to_string(path)?;
+        merge_existing_xmp(&existing, rating, label, &keywords)
+    } else {
+        format_xmp_document(rating, label, &keywords)
+    };
+    let tmp = path.with_file_name(format!(
+        "{}.tmp",
+        path.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(xml.as_bytes())?;
+    }
+    fs::rename(&tmp, path)?;
     Ok(())
 }
 
@@ -169,6 +373,7 @@ pub fn write_results(
             "metadata",
             "pixel_features",
             "flags",
+            "blur_causes",
             "manual_decision",
             "personal_suggestion",
             "stage_seconds",
@@ -196,6 +401,11 @@ pub fn write_results(
                 serde_json::to_string(&r.meta).unwrap_or_default(),
                 serde_json::to_string(&r.pixels).unwrap_or_default(),
                 serde_json::to_string(&r.flags).unwrap_or_default(),
+                r.blur_causes
+                    .iter()
+                    .map(|c| c.as_str())
+                    .collect::<Vec<_>>()
+                    .join(","),
                 r.manual.map(|s| s.as_str()).unwrap_or("").to_string(),
                 r.learned.map(|s| s.as_str()).unwrap_or("").to_string(),
                 serde_json::to_string(&r.timings).unwrap_or_default(),
@@ -272,10 +482,12 @@ pub fn write_results(
                 }
                 if let ExportCopyMode::KeepJpeg { max_edge, quality } = copy_mode {
                     let mut rgb = read_preview_rgb(&src).map_err(std::io::Error::other)?;
-                    if max_edge > 0 && rgb.width().max(rgb.height()) > max_edge {
-                        rgb = DynamicImage::ImageRgb8(rgb)
-                            .resize(max_edge, max_edge, FilterType::Lanczos3)
-                            .to_rgb8();
+                    let max_dim = rgb.width().max(rgb.height());
+                    if max_edge > 0 && max_dim > max_edge {
+                        let s = max_edge as f64 / max_dim as f64;
+                        let nw = (rgb.width() as f64 * s).round().max(1.0) as u32;
+                        let nh = (rgb.height() as f64 * s).round().max(1.0) as u32;
+                        rgb = resize_rgb_simd(&rgb, nw, nh, true);
                     }
                     let mut f = fs::File::create(&partial)?;
                     let enc = JpegEncoder::new_with_quality(&mut f, quality);
@@ -295,19 +507,12 @@ pub fn write_results(
                     if xmp && is_raw_path(&dest) {
                         let source_sidecar = src.with_extension("xmp");
                         let target_sidecar = dest.with_extension("xmp");
-                        let xmp_res = if source_sidecar.exists() {
-                            OpenOptions::new()
-                                .write(true)
-                                .create_new(true)
-                                .open(&target_sidecar)
-                                .and_then(|mut dst| {
-                                    let mut src_f = fs::File::open(&source_sidecar)?;
-                                    std::io::copy(&mut src_f, &mut dst)?;
-                                    Ok(())
-                                })
-                        } else {
-                            write_xmp(&target_sidecar, r.final_status())
-                        };
+                        let xmp_res = (|| -> std::io::Result<()> {
+                            if source_sidecar.exists() && !target_sidecar.exists() {
+                                fs::copy(&source_sidecar, &target_sidecar)?;
+                            }
+                            write_or_merge_xmp(&target_sidecar, r)
+                        })();
                         if let Err(e) = xmp_res {
                             sidecar_errors.push(format!("{}: {e}", r.file));
                         }
